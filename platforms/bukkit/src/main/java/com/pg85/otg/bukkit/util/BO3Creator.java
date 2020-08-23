@@ -30,12 +30,8 @@ import com.sk89q.worldedit.bukkit.selections.Selection;
 
 import net.minecraft.server.v1_12_R1.ChunkCoordIntPair;
 
-public class BO3Creator
+public class BO3Creator extends BOCreator
 {
-    private String name;
-    private boolean includeAir = false;
-    private boolean includeTiles = false;
-
     public BO3Creator(String name)
     {
         this.name = name;
@@ -318,28 +314,5 @@ public class BO3Creator
             }
         }
         return true;
-
-    }
-
-    private String getTileEntityName(NamedBinaryTag tag)
-    {
-        NamedBinaryTag idTag = tag.getTag("id");
-        if (idTag != null)
-        {
-            String name = (String) idTag.getValue();
-
-            return name.replace("minecraft:", "").replace(':', '_');
-        }
-        return "Unknown";
-    }
-
-    public void includeAir(boolean include)
-    {
-        this.includeAir = include;
-    }
-
-    public void includeTiles(boolean include)
-    {
-        this.includeTiles = include;
     }
 }
