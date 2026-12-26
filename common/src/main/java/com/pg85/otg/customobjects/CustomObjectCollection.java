@@ -115,7 +115,7 @@ public class CustomObjectCollection
             long dur = System.nanoTime() - t0;
             OBJ_LOAD_NANOS.addAndGet(dur);
             OBJ_MAX_LOAD_NANOS.accumulateAndGet(dur, Math::max);
-            if (dur >= SLOW_LOG_NANOS)
+            if (dur >= SLOW_LOG_NANOS && OTG.getPluginConfig().spawnLog)
             {
                 OTG.log(LogMarker.INFO, String.format(Locale.ROOT,
                         "[OTG-Flow SlowObj] load=%.1fms file=%s world=%s thread=%s",
@@ -314,7 +314,7 @@ public class CustomObjectCollection
             {
                 OBJ_WAIT_NANOS.addAndGet(waited);
                 OBJ_MAX_WAIT_NANOS.accumulateAndGet(waited, Math::max);
-                if (waited >= SLOW_LOG_NANOS)
+                if (waited >= SLOW_LOG_NANOS && OTG.getPluginConfig().spawnLog)
                 {
                     OTG.log(LogMarker.INFO, String.format(Locale.ROOT,
                             "[OTG-Flow SlowObjWait] wait=%.1fms obj=%s world=%s thread=%s",

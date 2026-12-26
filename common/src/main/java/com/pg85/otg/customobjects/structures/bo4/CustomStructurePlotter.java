@@ -632,7 +632,7 @@ public class CustomStructurePlotter
         if (waitNs > 100_000L) {
             PLOT_WAIT_NANOS.addAndGet(waitNs);
             PLOT_MAX_WAIT_NANOS.accumulateAndGet(waitNs, Math::max);
-            if (waitNs >= 100_000_000L) {
+            if (waitNs >= 100_000_000L && OTG.getPluginConfig().spawnLog) {
                 OTG.log(LogMarker.WARN, String.format(java.util.Locale.ROOT,
                         "[OTG-Flow SlowPlotWait] kind=%s wait=%.1fms chunk=%d,%d thread=%s",
                         kind, waitNs / 1_000_000.0, coord.getChunkX(), coord.getChunkZ(), Thread.currentThread().getName()));
@@ -647,12 +647,12 @@ public class CustomStructurePlotter
     private static void recordPlotHold(long holdNs, ChunkCoordinate coord, String kind, String detail) {
         PLOT_HOLD_NANOS.addAndGet(holdNs);
         PLOT_MAX_HOLD_NANOS.accumulateAndGet(holdNs, Math::max);
-        if (holdNs >= 250_000_000L) {
+        if (holdNs >= 250_000_000L && OTG.getPluginConfig().spawnLog) {
             OTG.log(LogMarker.WARN, String.format(java.util.Locale.ROOT,
                     "[OTG-Flow SlowPlotHold] kind=%s hold=%.1fms chunk=%d,%d thread=%s%s",
                     kind, holdNs / 1_000_000.0, coord.getChunkX(), coord.getChunkZ(),
                     Thread.currentThread().getName(), detail != null ? " " + detail : ""));
-        } else if (holdNs >= PLOT_SLOW_LOG_NANOS) {
+        } else if (holdNs >= PLOT_SLOW_LOG_NANOS && OTG.getPluginConfig().spawnLog) {
             OTG.log(LogMarker.INFO, String.format(java.util.Locale.ROOT,
                     "[OTG-Flow SlowPlotHold] kind=%s hold=%.1fms chunk=%d,%d thread=%s%s",
                     kind, holdNs / 1_000_000.0, coord.getChunkX(), coord.getChunkZ(),
