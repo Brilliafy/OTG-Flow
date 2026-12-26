@@ -81,6 +81,26 @@ public abstract class StringHelper
         }
     }
 
+    /** Stock OTG 9.7 API compatibility. */
+    public static boolean specifiesBlockData(String materialString)
+    {
+        int indexOfColon = materialString.lastIndexOf(":");
+        if(indexOfColon > 0)
+        {
+            String blockDataString = materialString.substring(indexOfColon + 1);
+            try
+            {
+                Integer.parseInt(blockDataString);
+                return true;
+            }
+            catch(NumberFormatException numberFormatException)
+            {
+                // ignore
+            }
+        }
+        return false;
+    }
+
     public static boolean isNumber(String s)
     {
         boolean digitFound = false;

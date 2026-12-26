@@ -16,9 +16,9 @@ import net.minecraftforge.fml.common.registry.EntityEntry;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Methods for conversion between mob lists in Minecraft and in the plugin.
@@ -26,8 +26,8 @@ import java.util.Set;
  */
 public final class MobSpawnGroupHelper
 {
-    private static HashMap<String, Class<? extends Entity>> FoundEntitiesByClassName = new HashMap<String, Class<? extends Entity>>();
-    private static HashMap<String, Class<? extends Entity>> FoundEntitiesByName = new HashMap<String, Class<? extends Entity>>();
+    private static final ConcurrentHashMap<String, Class<? extends Entity>> FoundEntitiesByClassName = new ConcurrentHashMap<String, Class<? extends Entity>>();
+    private static final ConcurrentHashMap<String, Class<? extends Entity>> FoundEntitiesByName = new ConcurrentHashMap<String, Class<? extends Entity>>();
 	
     /**
      * Transforms our MobType into Minecraft's EnumCreatureType.

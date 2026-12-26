@@ -59,7 +59,18 @@ public abstract class BlockContainer
 
         public static BlockContainer of(LocalMaterialData material)
         {
-            return INSTANCES.computeIfAbsent(material.withBlockData(), WithoutTag::new);
+            LocalMaterialData key = material.withBlockData();
+            synchronized (INSTANCES)
+            {
+                WithoutTag existing = INSTANCES.get(key);
+                if (existing != null)
+                {
+                    return existing;
+                }
+                WithoutTag created = new WithoutTag(key);
+                INSTANCES.put(key, created);
+                return created;
+            }
         }
 
         @Override

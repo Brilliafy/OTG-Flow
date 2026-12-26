@@ -1,40 +1,34 @@
 package com.pg85.otg.generator.biome;
 
-// TODO: Is this actually useful? Remove or rewrite this and document it.
+/** Thread-confined biome array cache; no shared pool monitor on the biome hot path. */
 public class ArraysCacheManager
 {
-
-    private static final ArraysCache[] ARRAYS_CACHES = new ArraysCache[4];
-
-    static
-    {
-        for (int i = 0; i < ARRAYS_CACHES.length; i++)
-            ARRAYS_CACHES[i] = new ArraysCache();
-
-    }
+    private static final ThreadLocal<ArraysCache> CACHE = ThreadLocal.withInitial(ArraysCache::new);
+    private static final ThreadLocal<Boolean> IN_USE = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
     static ArraysCache getCache()
     {
-        synchronized (ARRAYS_CACHES)
+        if (Boolean.TRUE.equals(IN_USE.get()))
         {
-            for (ArraysCache ArraysCache : ARRAYS_CACHES)
-            {
-                if (ArraysCache.isFree)
-                {
-                    ArraysCache.isFree = false;
-                    return ArraysCache;
-                }
-            }
-
+            // Nested biome call on the same thread: use a temporary cache.
+            return new ArraysCache();
         }
-        return null; // Exception ??
+        ArraysCache cache = CACHE.get();
+        IN_USE.set(Boolean.TRUE);
+        return cache;
     }
 
     static void releaseCache(ArraysCache cache)
     {
-        synchronized (ARRAYS_CACHES)
+        if (cache != null)
         {
+            // Reset the array stack bounds; otherwise the thread-local cache leaks
+            // slots until smallArraysNext overruns the 128-slot small array pool.
             cache.release();
+        }
+        if (cache == CACHE.get())
+        {
+            IN_USE.set(Boolean.FALSE);
         }
     }
 

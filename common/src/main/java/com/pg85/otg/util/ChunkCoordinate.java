@@ -29,6 +29,36 @@ public class ChunkCoordinate
     private final int chunkX;
     private final int chunkZ;
 
+    // BO3/BO4 spawning calls these factories per block and immediately uses the result
+    // as a map/set key. A small per-thread canonical cache removes the dominant
+    // allocation churn while preserving immutable value semantics.
+    private static final int CACHE_SIZE = 256;
+    private static final int CACHE_MASK = CACHE_SIZE - 1;
+
+    private static final class Cache
+    {
+        final long[] keys = new long[CACHE_SIZE];
+        final ChunkCoordinate[] values = new ChunkCoordinate[CACHE_SIZE];
+    }
+
+    private static final ThreadLocal<Cache> CANONICAL_CACHE = ThreadLocal.withInitial(Cache::new);
+
+    private static ChunkCoordinate cached(int chunkX, int chunkZ)
+    {
+        long key = ((long) chunkX << 32) | (chunkZ & 0xFFFFFFFFL);
+        Cache cache = CANONICAL_CACHE.get();
+        int idx = (int) (((key ^ (key >>> 32)) * 0x9E3779B97F4A7C15L) >>> 56) & CACHE_MASK;
+        ChunkCoordinate existing = cache.values[idx];
+        if (existing != null && cache.keys[idx] == key)
+        {
+            return existing;
+        }
+        ChunkCoordinate created = new ChunkCoordinate(chunkX, chunkZ);
+        cache.keys[idx] = key;
+        cache.values[idx] = created;
+        return created;
+    }
+
     private ChunkCoordinate(int chunkX, int chunkZ)
     {
         this.chunkX = chunkX;
@@ -122,7 +152,7 @@ public class ChunkCoordinate
         // Because of the way Minecraft population works, objects should never
         // be placed in the bottom left corner of a chunk. That's why this
         // formula looks a bit overly complicated. <-- TODO: Why should objects never be placed in the bottom-left corner of a chunk?
-        return new ChunkCoordinate(
+        return cached(
             (blockX - CHUNK_POPULATION_OFFSET_X) >> 4,
             (blockZ - CHUNK_POPULATION_OFFSET_Z) >> 4
         );
@@ -136,17 +166,17 @@ public class ChunkCoordinate
      */
     public static ChunkCoordinate fromBlockCoords(int blockX, int blockZ)
     {
-        return new ChunkCoordinate(blockX >> 4, blockZ >> 4);
+        return cached(blockX >> 4, blockZ >> 4);
     }
 
     public static ChunkCoordinate fromChunkCoords(int chunkX, int chunkZ)
     {
-        return new ChunkCoordinate(chunkX, chunkZ);
+        return cached(chunkX, chunkZ);
     }
     
     public static ChunkCoordinate fromPacked(long packed)
     {
-        return new ChunkCoordinate(packedX(packed), packedZ(packed));
+        return cached(packedX(packed), packedZ(packed));
     }
     
     public static long packed(int chunkX, int chunkZ)
@@ -166,7 +196,7 @@ public class ChunkCoordinate
     
     public static ChunkCoordinate read(DataInput in) throws IOException
     {
-        return new ChunkCoordinate(in.readInt(), in.readInt());
+        return cached(in.readInt(), in.readInt());
     }
     
     public static void write(DataOutput out, ChunkCoordinate chunkCoordinate) throws IOException

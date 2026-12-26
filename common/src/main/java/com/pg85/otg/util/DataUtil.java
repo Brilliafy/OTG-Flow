@@ -99,7 +99,7 @@ public class DataUtil
 
     public static void readCompressed(Path file, Path backup, IOBiConsumer<Path, DataInputStream> reader)
     {
-        try(DataInputStream in = new DataInputStream(new BufferedInputStream(CompressionUtils.newInflaterInputStream(file))))
+        try(DataInputStream in = new DataInputStream(new BufferedInputStream(CompressionUtils.newInflaterInputStream(file), 65536)))
         {
             reader.accept(file, in);
             return;
@@ -109,7 +109,7 @@ public class DataUtil
             OTG.log(LogMarker.INFO, "Failed to load " + file.toAbsolutePath() + ", trying to load backup.");
             e.printStackTrace();
 
-            try(DataInputStream in = new DataInputStream(new BufferedInputStream(CompressionUtils.newInflaterInputStream(backup))))
+            try(DataInputStream in = new DataInputStream(new BufferedInputStream(CompressionUtils.newInflaterInputStream(backup), 65536)))
             {
                 reader.accept(backup, in);
             }

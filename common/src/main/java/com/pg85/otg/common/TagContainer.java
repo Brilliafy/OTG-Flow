@@ -3,15 +3,13 @@ package com.pg85.otg.common;
 import java.nio.file.Path;
 import java.util.AbstractMap.SimpleEntry;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import com.pg85.otg.util.bo3.NamedBinaryTag;
 
-import it.unimi.dsi.fastutil.objects.Object2ReferenceMap;
-import it.unimi.dsi.fastutil.objects.Object2ReferenceOpenHashMap;
-
 public class TagContainer
 {
-    private static final Object2ReferenceMap<Map.Entry<Path, String>, TagContainer> INSTANCES = new Object2ReferenceOpenHashMap<>();
+    private static final ConcurrentHashMap<Map.Entry<Path, String>, TagContainer> INSTANCES = new ConcurrentHashMap<>();
     private final String relativePath;
     private final TagProvider tagProvider;
 

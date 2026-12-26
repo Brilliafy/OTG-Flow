@@ -96,7 +96,7 @@ public class ForgeWorld implements LocalWorld
 	public boolean isLoadedOnServer;	
 	public int clientDimensionId = 0;
     private OTGChunkGenerator generator;
-    public World world;
+    public volatile World world;
     private ConfigProvider settings;
     private CustomStructureCache structureCache;
     private String name;
@@ -130,9 +130,9 @@ public class ForgeWorld implements LocalWorld
     private WorldGenTaiga1 taigaTree1;
     private WorldGenTaiga2 taigaTree2;
     
-    // 32x32 biomes cache for fast lookups during population
-    private LocalBiome[][] cachedBiomes;
-    private boolean cacheIsValid;
+    // 32x32 biomes cache for fast lookups during population (per-thread isolation)
+    private final ThreadLocal<LocalBiome[][]> cachedBiomes = new ThreadLocal<>();
+    private final ThreadLocal<Boolean> cacheIsValid = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
     public ForgeWorld(String _name)
     {
@@ -416,30 +416,36 @@ public class ForgeWorld implements LocalWorld
     public LocalBiome getBiomeForPopulation(int worldX, int worldZ, ChunkCoordinate chunkBeingPopulated)
     {
     	// Cache is invalidated when cascading chunkgen happens.
-    	return !cacheIsValid ? getBiome(worldX, worldZ) : this.cachedBiomes[worldX - chunkBeingPopulated.getBlockX()][worldZ - chunkBeingPopulated.getBlockZ()];
+    	LocalBiome[][] biomes = this.cachedBiomes.get();
+    	if (Boolean.TRUE.equals(this.cacheIsValid.get()) && biomes != null)
+    	{
+    		return biomes[worldX - chunkBeingPopulated.getBlockX()][worldZ - chunkBeingPopulated.getBlockZ()];
+    	}
+    	return getBiome(worldX, worldZ);
     }
 
 	@Override
 	public void cacheBiomesForPopulation(ChunkCoordinate chunkCoord)
 	{
-		this.cachedBiomes = new LocalBiome[32][32];
-		
+		LocalBiome[][] biomes = new LocalBiome[32][32];
 		int areaSize = 32; 
 		for(int x = 0; x < areaSize; x++)
 		{
 			for(int z = 0; z < areaSize; z++)
 			{
-				this.cachedBiomes[x][z] = getBiome(chunkCoord.getBlockX() + x, chunkCoord.getBlockZ() + z);
+				biomes[x][z] = getBiome(chunkCoord.getBlockX() + x, chunkCoord.getBlockZ() + z);
 			}
 		}
-		this.cacheIsValid = true;
+		this.cachedBiomes.set(biomes);
+		this.cacheIsValid.set(Boolean.TRUE);
 	}
 	
 	// Population biome cache is invalidated when cascading chunkgen happens
 	@Override
 	public void invalidatePopulationBiomeCache()
 	{
-		this.cacheIsValid = false;
+		this.cachedBiomes.remove();
+		this.cacheIsValid.set(Boolean.FALSE);
 	}
 
     @Override

@@ -2,6 +2,7 @@ package com.pg85.otg.customobjects.structures.bo4;
 
 import java.util.Random;
 import java.util.Stack;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.pg85.otg.OTG;
 import com.pg85.otg.common.LocalWorld;
@@ -14,7 +15,7 @@ import com.pg85.otg.util.helpers.RandomHelper;
 
 class BranchDataItem
 {
-	private static int BranchDataItemCounter = -1;
+	private static final AtomicInteger BranchDataItemCounter = new AtomicInteger(-1);
 	
 	BO4CustomStructureCoordinate branch;
 	ChunkCoordinate chunkCoordinate;
@@ -45,8 +46,7 @@ class BranchDataItem
 		this.minimumSize = minimumSize;
 		this.chunkCoordinate = com.pg85.otg.util.ChunkCoordinate.fromBlockCoords(this.branch.getX(), this.branch.getZ());
 
-		BranchDataItem.BranchDataItemCounter += 1; // TODO: Reset this somewhere for each new world created?
-		branchNumber = BranchDataItem.BranchDataItemCounter;
+		branchNumber = BranchDataItem.BranchDataItemCounter.incrementAndGet();
 	}	
 	
 	Stack<BranchDataItem> getChildren(boolean dontSpawn, LocalWorld world, ChunkCoordinate chunkBeingPopulated)

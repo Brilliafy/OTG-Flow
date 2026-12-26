@@ -48,9 +48,9 @@ public interface LayerRNG
 
     class Default implements LayerRNG
     {
-        private final RNG rng = new RNG();
-        private long scrambledLayerSeed;
-        private long scrambledWorldSeed;
+        private final ThreadLocal<RNG> rng = ThreadLocal.withInitial(RNG::new);
+        private volatile long scrambledLayerSeed;
+        private volatile long scrambledWorldSeed;
 
         @Override
         public void setLayerSeed(long seed)
@@ -67,13 +67,13 @@ public interface LayerRNG
         @Override
         public void initChunkSeed(int x, int z)
         {
-            this.rng.setSeed(this.scrambledWorldSeed ^ (x & 0xFFFF_FFFFL | (z & 0xFFFF_FFFFL) << 32));
+            this.rng.get().setSeed(this.scrambledWorldSeed ^ (x & 0xFFFF_FFFFL | (z & 0xFFFF_FFFFL) << 32));
         }
 
         @Override
         public int nextChunkInt(int bound)
         {
-            return this.rng.nextInt(bound);
+            return this.rng.get().nextInt(bound);
         }
     }
 
@@ -83,10 +83,15 @@ public interface LayerRNG
         private static final long M = 6364136223846793005L;
         private static final long A = 1442695040888963407L;
 
-        private long scrambledLayerSeed;
-        private long scrambledWorldSeed;
-        private long scrambledChunkSeed;
-        private long scrambledGroupSeed;
+        private static final class Scratch
+        {
+            long chunkSeed;
+            long groupSeed;
+        }
+
+        private final ThreadLocal<Scratch> scratch = ThreadLocal.withInitial(Scratch::new);
+        private volatile long scrambledLayerSeed;
+        private volatile long scrambledWorldSeed;
 
         @Override
         public void setLayerSeed(long seed)
@@ -118,13 +123,14 @@ public interface LayerRNG
         @Override
         public void initChunkSeed(long x, long z)
         {
-            this.scrambledChunkSeed = scramble22(this.scrambledWorldSeed, x, z);
+            this.scratch.get().chunkSeed = scramble22(this.scrambledWorldSeed, x, z);
         }
 
         @Override
         public void initGroupSeed(long x, long z)
         {
-            this.scrambledGroupSeed = scramble22(this.scrambledChunkSeed, x, z);
+            Scratch s = this.scratch.get();
+            s.groupSeed = scramble22(s.chunkSeed, x, z);
         }
 
         private static long scramble22(long base, long addend1, long addend2)
@@ -140,24 +146,26 @@ public interface LayerRNG
         @Override
         public int nextChunkInt(int bound)
         {
-            int i = (int) ((this.scrambledChunkSeed >> 24) % bound);
+            Scratch s = this.scratch.get();
+            int i = (int) ((s.chunkSeed >> 24) % bound);
             if(i < 0)
             {
                 i += bound;
             }
-            this.scrambledChunkSeed = scramble1(this.scrambledChunkSeed, this.scrambledWorldSeed);
+            s.chunkSeed = scramble1(s.chunkSeed, this.scrambledWorldSeed);
             return i;
         }
 
         @Override
         public int nextGroupInt(int bound)
         {
-            int i = (int) ((this.scrambledGroupSeed >> 24) % bound);
+            Scratch s = this.scratch.get();
+            int i = (int) ((s.groupSeed >> 24) % bound);
             if(i < 0)
             {
                 i += bound;
             }
-            this.scrambledGroupSeed = scramble1(this.scrambledGroupSeed, this.scrambledChunkSeed);
+            s.groupSeed = scramble1(s.groupSeed, s.chunkSeed);
             return i;
         }
 

@@ -81,7 +81,7 @@ public class LiquidGen extends Resource
     	
         int y = RandomHelper.numberInRange(rand, minAltitude, maxAltitude);
         
-        material = material.parseForWorld(world);
+        LocalMaterialData effectiveMaterial = this.material.parseForWorld(world);
         sourceBlocks.parseForWorld(world);
 
         LocalMaterialData worldMaterial = world.getMaterial(x, y + 1, z, chunkBeingPopulated);
@@ -123,7 +123,7 @@ public class LiquidGen extends Resource
 
         if ((i == 3) && (j == 1))
         {
-            world.setBlock(x, y, z, material, null, chunkBeingPopulated, false);
+            world.setBlock(x, y, z, effectiveMaterial, null, chunkBeingPopulated, false);
         }
     }
 

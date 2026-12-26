@@ -1,5 +1,6 @@
 package com.pg85.otg.generator.resource;
 
+import com.pg85.otg.common.LocalMaterialData;
 import com.pg85.otg.common.LocalWorld;
 import com.pg85.otg.configuration.biome.BiomeConfig;
 import com.pg85.otg.configuration.standard.PluginStandardValues;
@@ -138,12 +139,12 @@ public class VeinGen extends Resource
         // Find all veins that reach this chunk, and spawn them
         int searchRadius = (this.maxRadius + 15) / 16;
         
-        material = material.parseForWorld(world);
+        LocalMaterialData effectiveMaterial = this.material.parseForWorld(world);
         sourceBlocks.parseForWorld(world);
 
         if(world.getConfigs().getWorldConfig().disableOreGen)
         {
-        	if(MaterialHelper.isOre(this.material))
+        	if(MaterialHelper.isOre(effectiveMaterial))
         	{
         		return;
         	}

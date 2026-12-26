@@ -114,22 +114,26 @@ public class SurfacePatchGen extends Resource
     @Override
     public void spawn(LocalWorld world, Random rand, boolean villageInChunk, int x, int z, ChunkCoordinate chunkBeingPopulated)
     {
+        LocalMaterialData effectiveMaterial = this.material.parseForWorld(world);
+        sourceBlocks.parseForWorld(world);
+        spawnAt(world, x, z, chunkBeingPopulated, effectiveMaterial);
+    }
+
+    private void spawnAt(LocalWorld world, int x, int z, ChunkCoordinate chunkBeingPopulated, LocalMaterialData effectiveMaterial)
+    {
     	// Make sure we stay within population bounds, anything outside won't be spawned (unless it's in an existing chunk).
     	
         int y = world.getHighestBlockAboveYAt(x, z, chunkBeingPopulated) - 1;
         if (y < minAltitude || y > maxAltitude)
             return;
         
-        material = material.parseForWorld(world);
-        sourceBlocks.parseForWorld(world);
-		
         double yNoise = noiseGen.getYNoise(x * 0.25D, z * 0.25D);
         if (yNoise > 0.0D)
         {
             LocalMaterialData materialAtLocation = world.getMaterial(x, y, z, chunkBeingPopulated);
             if (sourceBlocks.contains(materialAtLocation))
             {
-                world.setBlock(x, y, z, material, null, chunkBeingPopulated, true);
+                world.setBlock(x, y, z, effectiveMaterial, null, chunkBeingPopulated, true);
 
                 if (yNoise < 0.12D)
                 {
@@ -142,6 +146,8 @@ public class SurfacePatchGen extends Resource
     @Override
     protected void spawnInChunk(LocalWorld world, Random random, boolean villageInChunk, ChunkCoordinate chunkCoord)
     {
+        LocalMaterialData effectiveMaterial = this.material.parseForWorld(world);
+        sourceBlocks.parseForWorld(world);
         int chunkX = chunkCoord.getBlockXCenter();
         int chunkZ = chunkCoord.getBlockZCenter();
         for (int z0 = 0; z0 < ChunkCoordinate.CHUNK_SIZE; z0++)
@@ -150,7 +156,7 @@ public class SurfacePatchGen extends Resource
             {
                 int x = chunkX + x0;
                 int z = chunkZ + z0;
-                spawn(world, random, false, x, z, chunkCoord);
+                spawnAt(world, x, z, chunkCoord, effectiveMaterial);
             }
         }
     }

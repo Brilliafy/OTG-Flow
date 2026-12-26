@@ -72,41 +72,46 @@ public class UnderWaterOreGen extends Resource
     	// Make sure we stay within population bounds, anything outside won't be spawned (unless it's in an existing chunk).
     	
         int firstSolidBlock = world.getBlockAboveSolidHeight(x, z, chunkBeingPopulated) - 1;
-        if (world.getBlockAboveLiquidHeight(x, z, chunkBeingPopulated) < firstSolidBlock || firstSolidBlock == -1)
+        if (firstSolidBlock < 0 || world.getBlockAboveLiquidHeight(x, z, chunkBeingPopulated) < firstSolidBlock)
         {
             return;
         }
         
-        material = material.parseForWorld(world);
+        LocalMaterialData effectiveMaterial = this.material.parseForWorld(world);
         sourceBlocks.parseForWorld(world);
 
         if(world.getConfigs().getWorldConfig().disableOreGen)
         {
-        	if(MaterialHelper.isOre(this.material))
+        	if(MaterialHelper.isOre(effectiveMaterial))
         	{
         		return;
         	}
         }
         
         int currentSize = rand.nextInt(this.size);
-        int two = 2;
-        int deltaX;
-        int deltaZ;
+        int currentSizeSq = currentSize * currentSize;
+        int minY = Math.max(0, firstSolidBlock - 2);
+        int maxY = Math.min(255, firstSolidBlock + 2);
         LocalMaterialData sourceBlock;
         for (int currentX = x - currentSize; currentX <= x + currentSize; currentX++)
         {
+            int deltaX = currentX - x;
+            int deltaXSq = deltaX * deltaX;
+            if (deltaXSq > currentSizeSq)
+            {
+                continue;
+            }
             for (int currentZ = z - currentSize; currentZ <= z + currentSize; currentZ++)
             {
-                deltaX = currentX - x;
-                deltaZ = currentZ - z;
-                if (deltaX * deltaX + deltaZ * deltaZ <= currentSize * currentSize)
+                int deltaZ = currentZ - z;
+                if (deltaXSq + deltaZ * deltaZ <= currentSizeSq)
                 {
-                    for (int y = firstSolidBlock - two; y <= firstSolidBlock + two; y++)
+                    for (int y = minY; y <= maxY; y++)
                     {
                         sourceBlock = world.getMaterial(currentX, y, currentZ, chunkBeingPopulated);
                         if (this.sourceBlocks.contains(sourceBlock))
                         {
-                            world.setBlock(currentX, y, currentZ, this.material, null, chunkBeingPopulated, true);
+                            world.setBlock(currentX, y, currentZ, effectiveMaterial, null, chunkBeingPopulated, true);
                         }
                     }
                 }

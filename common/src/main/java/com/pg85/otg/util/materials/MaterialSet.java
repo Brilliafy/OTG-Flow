@@ -2,9 +2,14 @@ package com.pg85.otg.util.materials;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -84,7 +89,8 @@ public class MaterialSet
             @Override
             boolean contains(MaterialSet set, LocalMaterialData material)
             {
-                return (set.map.getInt(material.withoutBlockData()) & (1 << material.getBlockData())) != 0;
+                Reference2IntMap<LocalMaterialData> current = set.worldflow$currentMap();
+                return (current.getInt(material.withoutBlockData()) & (1 << material.getBlockData())) != 0;
             }
         };
 
@@ -111,12 +117,15 @@ public class MaterialSet
      */
     private static final String NON_SOLID_MATERIALS = "NonSolid";
 
-    private static final Object2ObjectMap<List<String>, MaterialSet> INSTANCES = new Object2ObjectOpenHashMap<>();
+    private static final ConcurrentHashMap<List<String>, MaterialSet> INSTANCES = new ConcurrentHashMap<>();
     private Mode mode = Mode.DEFAULT;
-    private final Set<LocalMaterialData> materials = new LinkedHashSet<>();
+    private final Set<LocalMaterialData> wfMaterials = new LinkedHashSet<>();
     private final Reference2IntMap<LocalMaterialData> map = new Reference2IntOpenHashMap<>();
+    private final Map<LocalMaterialData, MaterialSetEntry> wfEntries = new LinkedHashMap<>();
+    /** Stock 9.7 public API: third-party OTG mixins iterate this field. */
+    public Set<MaterialSetEntry> materials = new LinkedHashSet<MaterialSetEntry>();
 
-    private MaterialSet()
+    public MaterialSet()
     {
 
     }
@@ -184,7 +193,7 @@ public class MaterialSet
      * @param input The name of the material to add.
      * @throws InvalidConfigException If the name is invalid.
      */
-    private void parseAndAdd(String input) throws InvalidConfigException
+    public void parseAndAdd(String input) throws InvalidConfigException
     {
         if(this.mode == Mode.ALL)
         {
@@ -193,14 +202,16 @@ public class MaterialSet
         if(input.equalsIgnoreCase(ALL_MATERIALS) || this.mode == Mode.SOLID && input.equalsIgnoreCase(SOLID_MATERIALS) || this.mode == Mode.NON_SOLID && input.equalsIgnoreCase(NON_SOLID_MATERIALS))
         {
             this.mode = Mode.ALL;
-            this.materials.clear();
+            this.wfMaterials.clear();
             this.map.clear();
+            this.materials.clear();
+            this.wfEntries.clear();
             return;
         }
         if(input.equalsIgnoreCase(SOLID_MATERIALS) && this.mode != Mode.SOLID)
         {
             this.mode = Mode.SOLID;
-            if(this.materials.removeIf(this.mode::contains))
+            if(this.removeMaterialsIf(this.mode::contains))
             {
                 this.recomputeMap();
             }
@@ -209,7 +220,7 @@ public class MaterialSet
         if(input.equalsIgnoreCase(NON_SOLID_MATERIALS) && this.mode != Mode.NON_SOLID)
         {
             this.mode = Mode.NON_SOLID;
-            if(this.materials.removeIf(this.mode::contains))
+            if(this.removeMaterialsIf(this.mode::contains))
             {
                 this.recomputeMap();
             }
@@ -219,17 +230,41 @@ public class MaterialSet
         LocalMaterialData material = MaterialHelper.readMaterial(input);
         if(!this.mode.contains(material))
         {
-            if(this.materials.add(material))
+            if(this.wfMaterials.add(material))
             {
                 this.computeMapEntry(material);
+                MaterialSetEntry entry = new MaterialSetEntry(material, StringHelper.specifiesBlockData(input));
+                this.wfEntries.put(material, entry);
+                this.materials.add(entry);
             }
         }
+    }
+
+    private boolean removeMaterialsIf(java.util.function.Predicate<LocalMaterialData> predicate)
+    {
+        boolean removed = false;
+        Iterator<LocalMaterialData> iterator = this.wfMaterials.iterator();
+        while(iterator.hasNext())
+        {
+            LocalMaterialData material = iterator.next();
+            if(predicate.test(material))
+            {
+                iterator.remove();
+                MaterialSetEntry entry = this.wfEntries.remove(material);
+                if(entry != null)
+                {
+                    this.materials.remove(entry);
+                }
+                removed = true;
+            }
+        }
+        return removed;
     }
 
     private void recomputeMap()
     {
         this.map.clear();
-        this.materials.forEach(this::computeMapEntry);
+        this.wfMaterials.forEach(this::computeMapEntry);
     }
 
     private void computeMapEntry(LocalMaterialData material)
@@ -251,7 +286,7 @@ public class MaterialSet
     {
         int hash = 1;
         hash = 31 * hash + this.mode.hashCode();
-        hash = 31 * hash + this.materials.hashCode();
+        hash = 31 * hash + this.wfMaterials.hashCode();
         return hash;
     }
 
@@ -271,33 +306,107 @@ public class MaterialSet
         {
             return false;
         }
-        if(!this.materials.equals(other.materials))
+        if(!this.wfMaterials.equals(other.wfMaterials))
         {
             return false;
         }
         return true;
     }
 
-    private boolean parsedFallBacks;
+    private static final class ParsedState
+    {
+        final Set<LocalMaterialData> materials = new LinkedHashSet<>();
+        final Reference2IntMap<LocalMaterialData> map = new Reference2IntOpenHashMap<>();
+    }
+
+    private final java.util.concurrent.ConcurrentHashMap<LocalWorld, ParsedState> parsedByWorld =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final ThreadLocal<Object[]> currentParsed = ThreadLocal.withInitial(() -> new Object[2]);
+    private volatile LocalWorld lastWorld;
+    private volatile ParsedState lastParsed;
+    private volatile boolean multiWorld;
+
+    private Reference2IntMap<LocalMaterialData> worldflow$currentMap()
+    {
+        if (!this.multiWorld)
+        {
+            ParsedState lp = this.lastParsed;
+            if (lp != null)
+            {
+                return lp.map;
+            }
+        }
+        Object[] current = this.currentParsed.get();
+        ParsedState state = current[1] instanceof ParsedState ? (ParsedState) current[1] : null;
+        if (state == null)
+        {
+            state = this.lastParsed;
+        }
+        return state != null ? state.map : this.map;
+    }
+
+    private ParsedState buildParsed(LocalWorld world)
+    {
+        ParsedState state = new ParsedState();
+        for (LocalMaterialData material : this.wfMaterials)
+        {
+            LocalMaterialData replacement = material.parseForWorld(world);
+            if (replacement == null)
+            {
+                replacement = material;
+            }
+            state.materials.add(replacement);
+            if (!replacement.isEmpty())
+            {
+                LocalMaterialData key = replacement.withoutBlockData();
+                int v = state.map.getInt(key);
+                if ((v & replacement.getBlockDataMask()) != replacement.getBlockDataMask())
+                {
+                    state.map.put(key, v | replacement.getBlockDataMask());
+                }
+            }
+        }
+        return state;
+    }
 
     public void parseForWorld(LocalWorld world)
     {
-        if(!this.parsedFallBacks)
+        if (world == null)
         {
-            this.parsedFallBacks = true;
-            for(LocalMaterialData material : this.materials)
+            return;
+        }
+        if (!this.multiWorld && this.lastWorld == world && this.lastParsed != null)
+        {
+            return;
+        }
+        Object[] current = this.currentParsed.get();
+        if (current[0] == world && current[1] instanceof ParsedState)
+        {
+            return;
+        }
+        ParsedState state = this.parsedByWorld.get(world);
+        if (state == null)
+        {
+            ParsedState built = this.buildParsed(world);
+            ParsedState prev = this.parsedByWorld.putIfAbsent(world, built);
+            state = prev != null ? prev : built;
+            if (this.parsedByWorld.size() > 1)
             {
-                LocalMaterialData replacement = material.parseForWorld(world);
-                if(replacement != material)
-                {
-                    this.materials.remove(material);
-                    this.map.remove(material.withoutBlockData());
-                    if(this.materials.add(replacement))
-                    {
-                        this.computeMapEntry(replacement);
-                    }
-                }
+                this.multiWorld = true;
             }
+        }
+        current[0] = world;
+        current[1] = state;
+        if (!this.multiWorld)
+        {
+            this.lastParsed = state;
+            this.lastWorld = world;
+        }
+        // Keep stock-visible MaterialSetEntry state resolved for the active world.
+        for(Map.Entry<LocalMaterialData, MaterialSetEntry> entry : this.wfEntries.entrySet())
+        {
+            LocalMaterialData replacement = entry.getKey().parseForWorld(world);
+            entry.getValue().material = replacement != null ? replacement : entry.getKey();
         }
     }
 
@@ -342,7 +451,7 @@ public class MaterialSet
                 prefix = Stream.empty();
                 break;
         }
-        return Stream.concat(prefix, this.materials.stream().map(Object::toString)).collect(Collectors.joining(","));
+        return Stream.concat(prefix, this.wfMaterials.stream().map(Object::toString)).collect(Collectors.joining(","));
     }
 
     /**
@@ -350,6 +459,12 @@ public class MaterialSet
      *
      * @return The new material set.
      */
+    /** Stock OTG 9.7 no-arg rotate (90 degrees clockwise). */
+    public MaterialSet rotate()
+    {
+        return this.rotate(Rotation.WEST);
+    }
+
     public MaterialSet rotate(Rotation rotation)
     {
         switch(rotation)
@@ -362,13 +477,17 @@ public class MaterialSet
                 MaterialSet rotatedSet = new MaterialSet();
                 rotatedSet.mode = this.mode;
                 boolean rotatedEqualsThis = true;
-                for(LocalMaterialData material : this.materials)
+                for(LocalMaterialData material : this.wfMaterials)
                 {
                     LocalMaterialData rotatedMaterial = material.rotate(rotation);
-                    rotatedSet.materials.add(rotatedMaterial);
+                    MaterialSetEntry oldEntry = this.wfEntries.get(material);
+                    MaterialSetEntry newEntry = new MaterialSetEntry(rotatedMaterial, oldEntry != null && oldEntry.includesBlockData());
+                    rotatedSet.wfMaterials.add(rotatedMaterial);
+                    rotatedSet.wfEntries.put(rotatedMaterial, newEntry);
+                    rotatedSet.materials.add(newEntry);
                     if(rotatedMaterial != material)
                     {
-                        rotatedEqualsThis = true;
+                        rotatedEqualsThis = false;
                     }
                 }
                 if(rotatedEqualsThis)

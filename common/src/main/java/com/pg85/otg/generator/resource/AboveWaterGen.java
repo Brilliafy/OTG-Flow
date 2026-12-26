@@ -32,7 +32,7 @@ public class AboveWaterGen extends Resource
             return;
 		}
 
-        material = material.parseForWorld(world);
+        LocalMaterialData effectiveMaterial = this.material.parseForWorld(world);
         
         int j;
         int k;
@@ -61,7 +61,7 @@ public class AboveWaterGen extends Resource
                 continue;
             }
             
-            world.setBlock(j, k, m, material, null, chunkBeingPopulated, false);
+            world.setBlock(j, k, m, effectiveMaterial, null, chunkBeingPopulated, false);
         }
     }
 

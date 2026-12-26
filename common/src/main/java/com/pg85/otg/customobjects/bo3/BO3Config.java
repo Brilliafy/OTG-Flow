@@ -179,9 +179,24 @@ public class BO3Config extends CustomObjectConfigFile
 		return this.reader.getFile();
 	}
 
-    public BO3BlockFunction[] getBlocks()
+    /** Stock 9.7 API: rotation 0 returns original blocks, 1..3 returns rotated copies. */
+    public BO3BlockFunction[] getBlocks(int rotation)
     {
-        return this.blocks;
+        if (rotation == 0)
+        {
+            return this.blocks;
+        }
+        com.pg85.otg.util.bo3.Rotation rot = com.pg85.otg.util.bo3.Rotation.getRotation(rotation);
+        if (rot == null)
+        {
+            return this.blocks;
+        }
+        BO3BlockFunction[] rotated = new BO3BlockFunction[this.blocks.length];
+        for (int i = 0; i < this.blocks.length; i++)
+        {
+            rotated[i] = this.blocks[i].rotate(rot);
+        }
+        return rotated;
     }
 
     public int blockCount()

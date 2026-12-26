@@ -1,7 +1,8 @@
 package com.pg85.otg.customobjects.bo4;
 
 import java.io.File;
-import java.util.ArrayList;
+import java.util.concurrent.ConcurrentHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.Random;
 
 import com.pg85.otg.OTG;
@@ -27,7 +28,41 @@ import com.pg85.otg.util.minecraft.defaults.DefaultMaterial;
 
 public class BO4 implements StructuredCustomObject
 {	
-	public boolean isInvalidConfig;
+	public volatile boolean isInvalidConfig;
+    private static final int MAX_MATERIAL_CACHE = 256;
+    private static final ConcurrentHashMap<String, LocalMaterialData> MATERIAL_CACHE = new ConcurrentHashMap<>();
+
+    private static long packCol(int x, int z)
+    {
+        return (((long) x) << 32) | (z & 0xFFFFFFFFL);
+    }
+
+    private LocalMaterialData resolveCachedMaterial(String name, LocalMaterialData fallback, String fieldName, boolean infoLog)
+    {
+        LocalMaterialData cached = MATERIAL_CACHE.get(name);
+        if (cached != null)
+        {
+            return cached;
+        }
+        try
+        {
+            LocalMaterialData parsed = MaterialHelper.readMaterial(name);
+            if (parsed != null && MATERIAL_CACHE.size() < MAX_MATERIAL_CACHE)
+            {
+                MATERIAL_CACHE.putIfAbsent(name, parsed);
+            }
+            return parsed;
+        }
+        catch (InvalidConfigException e1)
+        {
+            if (OTG.getPluginConfig().spawnLog)
+            {
+                OTG.log(infoLog ? LogMarker.INFO : LogMarker.WARN,
+                        "Value " + name + " for " + fieldName + " in BO4 " + this.getName() + " was not recognised. Using " + fallback + " instead.");
+            }
+            return fallback;
+        }
+    }
     private BO4Config config;
     private final String name;
     private final File file;
@@ -163,52 +198,25 @@ public class BO4 implements StructuredCustomObject
 			throw new RuntimeException("Settings was null for BO4 " + this.getName() + ". This should not be happening, please contact the developer.");
 		}
 
-    	try {
-    		bo3SurfaceBlock = replaceWithSurfaceBlock != null && replaceWithSurfaceBlock.length() > 0 ? MaterialHelper.readMaterial(replaceWithSurfaceBlock) : MaterialHelper.GRASS;
-		} catch (InvalidConfigException e1) {
-			bo3SurfaceBlock = MaterialHelper.GRASS;
-			if(OTG.getPluginConfig().spawnLog)
-			{
-				OTG.log(LogMarker.WARN, "Value " + replaceWithSurfaceBlock + " for replaceWithSurfaceBlock in BO4 " + this.getName() + " was not recognised. Using GRASS instead.");
-			}
-		}
-    	try {
-    		bo3GroundBlock = replaceWithGroundBlock != null && replaceWithGroundBlock.length() > 0 ? MaterialHelper.readMaterial(replaceWithGroundBlock) : MaterialHelper.DIRT;
-		} catch (InvalidConfigException e1) {
-			bo3GroundBlock = MaterialHelper.DIRT;
-			if(OTG.getPluginConfig().spawnLog)
-			{
-				OTG.log(LogMarker.WARN, "Value " + replaceWithGroundBlock + " for replaceWithGroundBlock in BO4 " + this.getName() + " was not recognised. Using DIRT instead.");
-			}
-		}
-    	try {
-    		bo3StoneBlock = replaceWithStoneBlock != null && replaceWithStoneBlock.length() > 0 ? MaterialHelper.readMaterial(replaceWithStoneBlock) : MaterialHelper.STONE;
-		} catch (InvalidConfigException e1) {
-			bo3StoneBlock = MaterialHelper.STONE;
-			if(OTG.getPluginConfig().spawnLog)
-			{
-				OTG.log(LogMarker.WARN, "Value " + replaceWithStoneBlock + " for replaceWithStoneBlock in BO4 " + this.getName() + " was not recognised. Using STONE instead.");
-			}
-		}
-    	
-    	try {
-			replaceBelowMaterial = config.replaceBelow != null && config.replaceBelow.toLowerCase().equals("none") ? null : replaceBelow != null && replaceBelow.length() > 0 ? MaterialHelper.readMaterial(replaceBelow) : null;
-		} catch (InvalidConfigException e1) {
-			replaceBelowMaterial = MaterialHelper.DIRT;
-			if(OTG.getPluginConfig().spawnLog)
-			{
-				OTG.log(LogMarker.INFO, "Value " + config.replaceBelow + " for replaceBelow in BO4 " + this.getName() + " was not recognised. Using DIRT instead.");
-			}
-		}
-    	try {
-			replaceAboveMaterial = config.replaceAbove != null && config.replaceAbove.toLowerCase().equals("none") ? null : replaceAbove != null && replaceAbove.length() > 0 ? MaterialHelper.readMaterial(replaceAbove) : null;
-		} catch (InvalidConfigException e1) {
-			replaceAboveMaterial = MaterialHelper.AIR;
-			if(OTG.getPluginConfig().spawnLog)
-			{
-				OTG.log(LogMarker.INFO, "Value " + config.replaceAbove + " for replaceAbove in BO4 " + this.getName() + " was not recognised. Using AIR instead.");
-			}
-		}
+    	bo3SurfaceBlock = (replaceWithSurfaceBlock != null && replaceWithSurfaceBlock.length() > 0)
+    			? resolveCachedMaterial(replaceWithSurfaceBlock, MaterialHelper.GRASS, "replaceWithSurfaceBlock", false)
+    			: MaterialHelper.GRASS;
+    	bo3GroundBlock = (replaceWithGroundBlock != null && replaceWithGroundBlock.length() > 0)
+    			? resolveCachedMaterial(replaceWithGroundBlock, MaterialHelper.DIRT, "replaceWithGroundBlock", false)
+    			: MaterialHelper.DIRT;
+    	bo3StoneBlock = (replaceWithStoneBlock != null && replaceWithStoneBlock.length() > 0)
+    			? resolveCachedMaterial(replaceWithStoneBlock, MaterialHelper.STONE, "replaceWithStoneBlock", false)
+    			: MaterialHelper.STONE;
+    	replaceBelowMaterial = (config.replaceBelow != null && config.replaceBelow.equalsIgnoreCase("none"))
+    			? null
+    			: (replaceBelow != null && replaceBelow.length() > 0)
+    				? resolveCachedMaterial(replaceBelow, MaterialHelper.DIRT, "replaceBelow", true)
+    				: null;
+    	replaceAboveMaterial = (config.replaceAbove != null && config.replaceAbove.equalsIgnoreCase("none"))
+    			? null
+    			: (replaceAbove != null && replaceAbove.length() > 0)
+    				? resolveCachedMaterial(replaceAbove, MaterialHelper.AIR, "replaceAbove", true)
+    				: null;
 
     	boolean isOnBiomeBorder = false;
 
@@ -243,18 +251,15 @@ public class BO4 implements StructuredCustomObject
 
     	// Get the right coordinates based on rotation
 
-    	ArrayList<Object[]> coordsAboveDone = new ArrayList<Object[]>();
-    	ArrayList<Object[]> coordsBelowDone = new ArrayList<Object[]>();
-
-    	BO4BlockContainer blockToQueueForSpawn = new BO4BlockContainer();
+    	LongOpenHashSet coordsAboveDone = null;
+    	LongOpenHashSet coordsBelowDone = null;
+    	final int targetCx = chunkCoord.getChunkX();
+    	final int targetCz = chunkCoord.getChunkZ();
     	LocalMaterialData sourceBlockMaterial;
-
     	boolean outOfBounds = false;
-    	ChunkCoordinate destChunk;
     	LocalMaterialData blockAbove;
-    	BO4RandomBlockFunction randomBlockFunction;    	
+    	BO4RandomBlockFunction randomBlockFunction;
     	BO4BlockFunction newBlock;
-    	boolean bFound;
 		int blockY;
 		int highestBlockToReplace;
     	
@@ -321,189 +326,124 @@ public class BO4 implements StructuredCustomObject
 	
 		        	if(replaceAboveMaterial != null && doReplaceAboveBelowOnly)
 		        	{
-		        		bFound = false;
-	        			for(Object[] coords : coordsAboveDone)
-	        			{
-	        				if((Integer)coords[0] == x + newBlock.x() && (Integer)coords[1] == z + newBlock.z())
-	        				{
-	        					bFound = true;
-	        					break;
-	        				}
-	        			}
-	
-		        		if(!bFound)
+		        		int wx = x + newBlock.x();
+		        		int wz = z + newBlock.z();
+		        		if(coordsAboveDone == null) coordsAboveDone = new LongOpenHashSet();
+		        		if(coordsAboveDone.add(packCol(wx, wz)))
 		        		{
-		        			coordsAboveDone.add(new Object[] { x + newBlock.x(), z + newBlock.z() });
-		        			blockY = y + newBlock.y() + 1; // TODO: This is wrong, should be the lowest block in the BO4 at these x-z coordinates. ReplaceAbove should be done before any blocks in this column are placed
-	        				highestBlockToReplace = world.getHighestBlockYAt(x + newBlock.x(), z + newBlock.z(), true, true, false, false, true, chunkBeingPopulated);
-	
+		        			blockY = y + newBlock.y() + 1;
+		        			highestBlockToReplace = world.getHighestBlockYAt(wx, wz, true, true, false, false, true, chunkBeingPopulated);
 		        			while(blockY <= highestBlockToReplace && blockY > y + newBlock.y())
 		        			{
-	                            blockToQueueForSpawn = new BO4BlockContainer();
-	
-		        				// TODO: Make override leaves and air configurable
-		        				// TODO: Make replaceAbove height configurable
-	                            blockToQueueForSpawn.x(x + newBlock.x());
-	                            blockToQueueForSpawn.y((short) blockY);
-	                            blockToQueueForSpawn.z(z + newBlock.z());
-	
-	        					destChunk = ChunkCoordinate.fromBlockCoords(blockToQueueForSpawn.x(), blockToQueueForSpawn.z());
-	        					if(chunkCoord.equals(destChunk))
-	        					{
-	    	        				if(spawnUnderWater && blockY >= waterLevel)
-	    			            	{
-	    	        					blockToQueueForSpawn.blockContainer = MaterialHelper.AIR.blockContainer();
-	    			            	} else {
-	    			            		// ReplaceAbove is not affected by sagc
-	    			            		blockToQueueForSpawn.blockContainer = replaceAboveMaterial.blockContainer();			            		
-	    			            	}
-	    							setBlock(world, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z(), blockToQueueForSpawn.material(), blockToQueueForSpawn.tag(), isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
-	        					} else {
-	        						outOfBounds = true;
-	        					}
-	
+		        				if((wx >> 4) == targetCx && (wz >> 4) == targetCz)
+		        				{
+		        					LocalMaterialData placeMat = (spawnUnderWater && blockY >= waterLevel) ? MaterialHelper.AIR : replaceAboveMaterial;
+		        					setBlock(world, wx, blockY, wz, placeMat, null, isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
+		        				} else {
+		        					outOfBounds = true;
+		        				}
 		        				blockY += 1;
 		        			}
 		        		}
 		        	}
-		        	        	
 		        	if(replaceBelowMaterial != null && newBlock.y() == 0 && !newBlock.material().isEmpty() && doReplaceAboveBelowOnly)
 		        	{
-		        		bFound = false;
-	        			for(Object[] coords : coordsBelowDone)
-	        			{
-	        				if((Integer)coords[0] == x + newBlock.x() && (Integer)coords[1] == z + newBlock.z())
-	        				{
-	        					bFound = true;
-	        					break;
-	        				}
-	        			}
-	
-		        		if(!bFound)
+		        		int wx = x + newBlock.x();
+		        		int wz = z + newBlock.z();
+		        		if(coordsBelowDone == null) coordsBelowDone = new LongOpenHashSet();
+		        		if(coordsBelowDone.add(packCol(wx, wz)))
 		        		{
-		        			coordsBelowDone.add(new Object[] { x + newBlock.x(), z + newBlock.z() });
 		        			blockY = y + newBlock.y() - 1;
-	
-	        				// TODO: Make override leaves and air configurable
-	        				// TODO: Make replaceBelow height configurable
 		        			while(blockY > PluginStandardValues.WORLD_DEPTH)
 		        			{
 		        				if(blockY < PluginStandardValues.WORLD_HEIGHT)
 		        				{
-		    						sourceBlockMaterial = world.getMaterial(x + newBlock.x(), blockY, z + newBlock.z(), chunkBeingPopulated);
-		    						
-		    						if(sourceBlockMaterial != null)
-		    						{	    						
-			                			if(!sourceBlockMaterial.isSolid())
-			                			{
-				                            blockToQueueForSpawn = new BO4BlockContainer();
-				                            blockToQueueForSpawn.x(x + newBlock.x());
-				                            blockToQueueForSpawn.y((short) blockY);
-				                            blockToQueueForSpawn.z(z + newBlock.z());
-				                            blockToQueueForSpawn.blockContainer = replaceBelowMaterial.blockContainer();
-			                				
-		                					destChunk = ChunkCoordinate.fromBlockCoords(blockToQueueForSpawn.x(), blockToQueueForSpawn.z());
-		                					if(chunkCoord.equals(destChunk))
-		                					{
-												// Apply sagc'd biome blocks, or replaced stone block, or replaced replaceBelowMaterial
-				                				if(replaceWithBiomeBlocks)
-				                				{
-				                					if (followGround)
-				                						blockToQueueForSpawn.blockContainer = biomeConfig.surfaceAndGroundControl.getGroundBlockAtHeight
-																(world, biomeConfig, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z()).blockContainer();
-				                					else if (followStone)
-				                						blockToQueueForSpawn.blockContainer = biomeConfig.getStoneBlockReplaced(world, y).blockContainer();
-				                					else if (followSurface)
-				                						blockToQueueForSpawn.blockContainer = biomeConfig.surfaceAndGroundControl.getSurfaceBlockAtHeight
-																(world, biomeConfig, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z()).blockContainer();
-				                					else
-														blockToQueueForSpawn.blockContainer = doBiomeConfigReplaceBlocks ? replaceBelowMaterial.parseWithBiomeAndHeight(world, biomeConfig, blockToQueueForSpawn.y()).blockContainer() : replaceBelowMaterial.blockContainer();
-				                				} else {
-				                					blockToQueueForSpawn.blockContainer = doBiomeConfigReplaceBlocks ? replaceBelowMaterial.parseWithBiomeAndHeight(world, biomeConfig, blockToQueueForSpawn.y()).blockContainer() : replaceBelowMaterial.blockContainer();
-						                            if(blockToQueueForSpawn.material() == null)
-						                            {
-						                            	blockToQueueForSpawn.blockContainer = MaterialHelper.DIRT.blockContainer();
-						                            }
-				                				}
-			                					setBlock(world, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z(), blockToQueueForSpawn.material(), blockToQueueForSpawn.tag(), isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
-		                					} else {
-		                						outOfBounds = true;
-		                					}
-			                			}
-			                			else if(sourceBlockMaterial.isSolid())
-			                			{
-			                				break;
-			                			}
-		    						}
+		        					sourceBlockMaterial = world.getMaterial(wx, blockY, wz, chunkBeingPopulated);
+		        					if(sourceBlockMaterial != null)
+		        					{
+		        						if(!sourceBlockMaterial.isSolid())
+		        						{
+		        							if((wx >> 4) == targetCx && (wz >> 4) == targetCz)
+		        							{
+		        								LocalMaterialData placeMat;
+		        								if(replaceWithBiomeBlocks)
+		        								{
+		        									if (followGround)
+		        										placeMat = biomeConfig.surfaceAndGroundControl.getGroundBlockAtHeight(world, biomeConfig, wx, blockY, wz);
+		        									else if (followStone)
+		        										placeMat = biomeConfig.getStoneBlockReplaced(world, y);
+		        									else if (followSurface)
+		        										placeMat = biomeConfig.surfaceAndGroundControl.getSurfaceBlockAtHeight(world, biomeConfig, wx, blockY, wz);
+		        									else
+		        										placeMat = doBiomeConfigReplaceBlocks ? replaceBelowMaterial.parseWithBiomeAndHeight(world, biomeConfig, blockY) : replaceBelowMaterial;
+		        								} else {
+		        									placeMat = doBiomeConfigReplaceBlocks ? replaceBelowMaterial.parseWithBiomeAndHeight(world, biomeConfig, blockY) : replaceBelowMaterial;
+		        									if(placeMat == null) placeMat = MaterialHelper.DIRT;
+		        								}
+		        								setBlock(world, wx, blockY, wz, placeMat, null, isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
+		        							} else {
+		        								outOfBounds = true;
+		        							}
+		        						}
+		        						else
+		        						{
+		        							break;
+		        						}
+		        					}
 		        				}
-		        				
 		        				blockY -= 1;
 		        			}
-	        			}
-		        	}	        	
-		        	
+		        		}
+		        	}
 		        	if(y + newBlock.y() > 0 && y + newBlock.y() < 256 && !doReplaceAboveBelowOnly)
 		        	{
-	                    blockToQueueForSpawn = new BO4BlockContainer();
-	                    blockToQueueForSpawn.x(x + newBlock.x());
-	                    blockToQueueForSpawn.y((short) (y + newBlock.y()));
-	                    blockToQueueForSpawn.z(z + newBlock.z());
-						blockToQueueForSpawn.blockContainer = newBlock.blockContainer;
-	
-						destChunk = ChunkCoordinate.fromBlockCoords(blockToQueueForSpawn.x(), blockToQueueForSpawn.z());
-						if(chunkCoord.equals(destChunk))
-						{					
-		    				if(replaceWithBiomeBlocks)
-		    				{
-		    					if(blockToQueueForSpawn.material().equals(bo3GroundBlock))
-		    					{
-		                			blockToQueueForSpawn.blockContainer = biomeConfig.surfaceAndGroundControl.getGroundBlockAtHeight(world, biomeConfig, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z()).blockContainer();
-		                			setBlock(world, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z(), blockToQueueForSpawn.material(), blockToQueueForSpawn.tag(), isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
-		                			continue;
-		    					}
-		    					else if(blockToQueueForSpawn.material().equals(bo3StoneBlock))
-		    					{
-		                			blockToQueueForSpawn.blockContainer = biomeConfig.getStoneBlockReplaced(world, blockToQueueForSpawn.y()).blockContainer();
-		                			setBlock(world, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z(), blockToQueueForSpawn.material(), blockToQueueForSpawn.tag(), isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);	                			
-		                			continue;
-		    					}
-		    					else if(blockToQueueForSpawn.material().equals(bo3SurfaceBlock))
-		    					{
-		    						blockAbove = world.getMaterial(blockToQueueForSpawn.x(), blockToQueueForSpawn.y() + 1, blockToQueueForSpawn.z(), chunkBeingPopulated);
-		    						if(blockAbove != null && (blockAbove.isSolid() || blockAbove.isLiquid()))
-		    						{
-		    							blockToQueueForSpawn.blockContainer = biomeConfig.surfaceAndGroundControl.getGroundBlockAtHeight(world, biomeConfig, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z()).blockContainer();	    							    							
-		    						} else {
-			                			blockToQueueForSpawn.blockContainer = biomeConfig.surfaceAndGroundControl.getSurfaceBlockAtHeight(world, biomeConfig, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z()).blockContainer();
-		    						}
-	
-		                			if(blockToQueueForSpawn.material().isAir())
-		                			{
-		                                if(blockToQueueForSpawn.y() < biomeConfig.waterLevelMax)
-		                                {
-		                                	blockToQueueForSpawn.blockContainer = MaterialHelper.WATER.blockContainer();
-		                                } else {
-		                                	blockToQueueForSpawn.blockContainer = doBiomeConfigReplaceBlocks ? newBlock.material().parseWithBiomeAndHeight(world, biomeConfig, blockToQueueForSpawn.y()).blockContainer() : newBlock.blockContainer;
-		                                }
-		                			}
-		                			setBlock(world, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z(), blockToQueueForSpawn.material(), blockToQueueForSpawn.tag(), isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);	                			
-		                			continue;
-		    					}
-		    				}
-		    				
-							// Don't spawn torches underwater
-		    				if(
-								spawnUnderWater && 
-								blockToQueueForSpawn.material().isMaterial(DefaultMaterial.TORCH) && 
-								world.getMaterial(blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z(), chunkBeingPopulated).isLiquid()
-							)
-		    				{
-		    					continue;
-		    				}						
-							setBlock(world, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z(), blockToQueueForSpawn.material(), blockToQueueForSpawn.tag(), isStructureAtSpawn, chunkBeingPopulated, biomeConfig, doBiomeConfigReplaceBlocks);
-						} else {
-							outOfBounds = true;
-						}
+		        		int wx = x + newBlock.x();
+		        		int wy = y + newBlock.y();
+		        		int wz = z + newBlock.z();
+		        		LocalMaterialData placeMat = newBlock.material();
+		        		NamedBinaryTag placeTag = newBlock.tag();
+		        		if((wx >> 4) == targetCx && (wz >> 4) == targetCz)
+		        		{
+		        			if(replaceWithBiomeBlocks)
+		        			{
+		        				if(placeMat.equals(bo3GroundBlock))
+		        				{
+		        					placeMat = biomeConfig.surfaceAndGroundControl.getGroundBlockAtHeight(world, biomeConfig, wx, wy, wz);
+		        					setBlock(world, wx, wy, wz, placeMat, placeTag, isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
+		        					continue;
+		        				}
+		        				else if(placeMat.equals(bo3StoneBlock))
+		        				{
+		        					placeMat = biomeConfig.getStoneBlockReplaced(world, wy);
+		        					setBlock(world, wx, wy, wz, placeMat, placeTag, isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
+		        					continue;
+		        				}
+		        				else if(placeMat.equals(bo3SurfaceBlock))
+		        				{
+		        					blockAbove = world.getMaterial(wx, wy + 1, wz, chunkBeingPopulated);
+		        					if(blockAbove != null && (blockAbove.isSolid() || blockAbove.isLiquid()))
+		        						placeMat = biomeConfig.surfaceAndGroundControl.getGroundBlockAtHeight(world, biomeConfig, wx, wy, wz);
+		        					else
+		        						placeMat = biomeConfig.surfaceAndGroundControl.getSurfaceBlockAtHeight(world, biomeConfig, wx, wy, wz);
+		        					if(placeMat.isAir())
+		        					{
+		        						if(wy < biomeConfig.waterLevelMax)
+		        							placeMat = MaterialHelper.WATER;
+		        						else
+		        							placeMat = doBiomeConfigReplaceBlocks ? newBlock.material().parseWithBiomeAndHeight(world, biomeConfig, wy) : newBlock.material();
+		        					}
+		        					setBlock(world, wx, wy, wz, placeMat, placeTag, isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
+		        					continue;
+		        				}
+		        			}
+		        			if(spawnUnderWater && placeMat.isMaterial(DefaultMaterial.TORCH) && world.getMaterial(wx, wy, wz, chunkBeingPopulated).isLiquid())
+		        			{
+		        				continue;
+		        			}
+		        			setBlock(world, wx, wy, wz, placeMat, placeTag, isStructureAtSpawn, chunkBeingPopulated, biomeConfig, doBiomeConfigReplaceBlocks);
+		        		} else {
+		        			outOfBounds = true;
+		        		}
 		        	}
 	        	} else {
 	
@@ -514,189 +454,126 @@ public class BO4 implements StructuredCustomObject
 	                }
 	        		
 	    			if(replaceAboveMaterial != null && doReplaceAboveBelowOnly)
-		        	{
-		        		bFound = false;
-	        			for(Object[] coords : coordsAboveDone)
-	        			{
-	        				if((Integer)coords[0] == x + block.x() && (Integer)coords[1] == z + block.z())
-	        				{
-	        					bFound = true;
-	        					break;
-	        				}
-	        			}
-	
-		        		if(!bFound)
-		        		{
-		        			coordsAboveDone.add(new Object[] { x + block.x(), z + block.z() });
-	        				blockY = (y + block.y() + 1); // TODO: This is wrong, should be the lowest block in the BO3 at these x-z coordinates. replaceAbove should be done before any blocks in this column are placed
-	        				highestBlockToReplace = world.getHighestBlockYAt(x + block.x(), z + block.z(), true, true, false, false, true, chunkBeingPopulated);
-	
-		        			while(blockY <= highestBlockToReplace && blockY > y + block.y())
-		        			{
-	                            blockToQueueForSpawn = new BO4BlockContainer();
-	
-		        				if(spawnUnderWater && blockY >= waterLevel)// && replaceAboveMaterial.isLiquid())
-				            	{
-		        					blockToQueueForSpawn.blockContainer = MaterialHelper.AIR.blockContainer();
-				            	} else {
-			                    	// ReplaceAbove is not affected by sagc
-				            		blockToQueueForSpawn.blockContainer = replaceAboveMaterial.blockContainer();
-				            	}
-	
-	                            blockToQueueForSpawn.x(x + block.x());
-	                            blockToQueueForSpawn.y((short)blockY);
-	                            blockToQueueForSpawn.z(z + block.z());
-	
-	        					destChunk = ChunkCoordinate.fromBlockCoords(blockToQueueForSpawn.x(), blockToQueueForSpawn.z());
-	        					if(chunkCoord.equals(destChunk))
-	        					{
-	       							setBlock(world, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z(), blockToQueueForSpawn.material(), blockToQueueForSpawn.tag(), isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
-	        					} else {
-	        						outOfBounds = true;
-	        					}
-		        				blockY += 1;
-		        			}
-		        		}
-		        	}   			
-	    			
+	    			{
+	    				int wx = x + block.x();
+	    				int wz = z + block.z();
+	    				if(coordsAboveDone == null) coordsAboveDone = new LongOpenHashSet();
+	    				if(coordsAboveDone.add(packCol(wx, wz)))
+	    				{
+	    					blockY = y + block.y() + 1;
+	    					highestBlockToReplace = world.getHighestBlockYAt(wx, wz, true, true, false, false, true, chunkBeingPopulated);
+	    					while(blockY <= highestBlockToReplace && blockY > y + block.y())
+	    					{
+	    						if((wx >> 4) == targetCx && (wz >> 4) == targetCz)
+	    						{
+	    							LocalMaterialData placeMat = (spawnUnderWater && blockY >= waterLevel) ? MaterialHelper.AIR : replaceAboveMaterial;
+	    							setBlock(world, wx, blockY, wz, placeMat, null, isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
+	    						} else {
+	    							outOfBounds = true;
+	    						}
+	    						blockY += 1;
+	    					}
+	    				}
+	    			}
 	    			if(replaceBelowMaterial != null && block.y() == 0 && !block.material().isEmpty() && doReplaceAboveBelowOnly)
 	    			{
-		        		bFound = false;
-	        			for(Object[] coords : coordsBelowDone)
-	        			{
-	        				if((Integer)coords[0] == x + block.x() && (Integer)coords[1] == z + block.z())
-	        				{
-	        					bFound = true;
-	        					break;
-	        				}
-	        			}
-	
-		        		if(!bFound)
-		        		{
-		        			coordsBelowDone.add(new Object[] { x + block.x(), z + block.z() });
-		        			blockY = y + block.y() - 1;
-	
-	        				// TODO: Make override leaves and air configurable
-	        				// TODO: Make replaceBelow height configurable
-		        			while(blockY > PluginStandardValues.WORLD_DEPTH)
-		        			{
-		        				if(blockY < PluginStandardValues.WORLD_HEIGHT)
-		        				{
-		    						sourceBlockMaterial = world.getMaterial(x + block.x(), blockY, z + block.z(), chunkBeingPopulated);
-		    						
-		    						if(sourceBlockMaterial != null)
-		    						{	    						
-			                			if(!sourceBlockMaterial.isSolid())
-			                			{
-				                            blockToQueueForSpawn = new BO4BlockContainer();
-				                            blockToQueueForSpawn.x(x + block.x());
-				                            blockToQueueForSpawn.y((short) blockY);
-				                            blockToQueueForSpawn.z(z + block.z());
-				                            blockToQueueForSpawn.blockContainer = replaceBelowMaterial.blockContainer();
-			                				
-		                					destChunk = ChunkCoordinate.fromBlockCoords(blockToQueueForSpawn.x(), blockToQueueForSpawn.z());
-		                					if(chunkCoord.equals(destChunk))
-		                					{
-						                        // Apply sagc'd biome blocks, or replaced stone block, or replaced replaceBelowMaterial
-				                				if(replaceWithBiomeBlocks)
-				                				{
-													if (followGround)
-														blockToQueueForSpawn.blockContainer = biomeConfig.surfaceAndGroundControl.getGroundBlockAtHeight
-																(world, biomeConfig, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z()).blockContainer();
-													else if (followStone)
-														blockToQueueForSpawn.blockContainer = biomeConfig.getStoneBlockReplaced(world, y).blockContainer();
-													else if (followSurface)
-														blockToQueueForSpawn.blockContainer = biomeConfig.surfaceAndGroundControl.getSurfaceBlockAtHeight
-																(world, biomeConfig, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z()).blockContainer();
-													else
-														blockToQueueForSpawn.blockContainer = doBiomeConfigReplaceBlocks ? replaceBelowMaterial.parseWithBiomeAndHeight(world, biomeConfig, blockToQueueForSpawn.y()).blockContainer() : replaceBelowMaterial.blockContainer();
-				                				} else {
-				                					blockToQueueForSpawn.blockContainer = doBiomeConfigReplaceBlocks ? replaceBelowMaterial.parseWithBiomeAndHeight(world, biomeConfig, blockToQueueForSpawn.y()).blockContainer() : replaceBelowMaterial.blockContainer();
-						                            if(blockToQueueForSpawn.material() == null)
-						                            {
-						                            	blockToQueueForSpawn.blockContainer = MaterialHelper.DIRT.blockContainer();
-						                            }
-				                				}
-		            							setBlock(world, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z(), blockToQueueForSpawn.material(), blockToQueueForSpawn.tag(), isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
-		                					} else {
-		                						outOfBounds = true;
-		                					}
-			                			}
-			                			else if(sourceBlockMaterial.isSolid())
-			                			{
-			                				break;
-			                			}
-		    						}
-		        				}
-	
-		        				blockY -= 1;
-		        			}
-	        			}    				
-		        	}
-	    			
+	    				int wx = x + block.x();
+	    				int wz = z + block.z();
+	    				if(coordsBelowDone == null) coordsBelowDone = new LongOpenHashSet();
+	    				if(coordsBelowDone.add(packCol(wx, wz)))
+	    				{
+	    					blockY = y + block.y() - 1;
+	    					while(blockY > PluginStandardValues.WORLD_DEPTH)
+	    					{
+	    						if(blockY < PluginStandardValues.WORLD_HEIGHT)
+	    						{
+	    							sourceBlockMaterial = world.getMaterial(wx, blockY, wz, chunkBeingPopulated);
+	    							if(sourceBlockMaterial != null)
+	    							{
+	    								if(!sourceBlockMaterial.isSolid())
+	    								{
+	    									if((wx >> 4) == targetCx && (wz >> 4) == targetCz)
+	    									{
+	    										LocalMaterialData placeMat;
+	    										if(replaceWithBiomeBlocks)
+	    										{
+	    											if (followGround)
+	    												placeMat = biomeConfig.surfaceAndGroundControl.getGroundBlockAtHeight(world, biomeConfig, wx, blockY, wz);
+	    											else if (followStone)
+	    												placeMat = biomeConfig.getStoneBlockReplaced(world, y);
+	    											else if (followSurface)
+	    												placeMat = biomeConfig.surfaceAndGroundControl.getSurfaceBlockAtHeight(world, biomeConfig, wx, blockY, wz);
+	    											else
+	    												placeMat = doBiomeConfigReplaceBlocks ? replaceBelowMaterial.parseWithBiomeAndHeight(world, biomeConfig, blockY) : replaceBelowMaterial;
+	    										} else {
+	    											placeMat = doBiomeConfigReplaceBlocks ? replaceBelowMaterial.parseWithBiomeAndHeight(world, biomeConfig, blockY) : replaceBelowMaterial;
+	    											if(placeMat == null) placeMat = MaterialHelper.DIRT;
+	    										}
+	    										setBlock(world, wx, blockY, wz, placeMat, null, isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
+	    									} else {
+	    										outOfBounds = true;
+	    									}
+	    								}
+	    								else
+	    								{
+	    									break;
+	    								}
+	    							}
+	    						}
+	    						blockY -= 1;
+	    					}
+	    				}
+	    			}
 	    			if(y + block.y() > 0 && y + block.y() < 256 && !doReplaceAboveBelowOnly)
 	    			{
-	                    blockToQueueForSpawn = new BO4BlockContainer();
-	                    blockToQueueForSpawn.x(x + block.x());
-	                    blockToQueueForSpawn.y((short) (y + block.y()));
-	                    blockToQueueForSpawn.z(z + block.z());
-						blockToQueueForSpawn.blockContainer = block.blockContainer;
-	
-						destChunk = ChunkCoordinate.fromBlockCoords(blockToQueueForSpawn.x(), blockToQueueForSpawn.z());
-						if(chunkCoord.equals(destChunk))
-						{						
-		    				if(replaceWithBiomeBlocks)
-		    				{
-		    					if(blockToQueueForSpawn.material().equals(bo3GroundBlock))
-		    					{
-		                			blockToQueueForSpawn.blockContainer = biomeConfig.surfaceAndGroundControl.getGroundBlockAtHeight(world, biomeConfig, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z()).blockContainer();
-		                			setBlock(world, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z(), blockToQueueForSpawn.material(), blockToQueueForSpawn.tag(), isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
-		                			continue;
-		    					}
-		    					else if(blockToQueueForSpawn.material().equals(bo3StoneBlock))
-		    					{
-		                			blockToQueueForSpawn.blockContainer = biomeConfig.getStoneBlockReplaced(world, blockToQueueForSpawn.y()).blockContainer();
-		                			setBlock(world, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z(), blockToQueueForSpawn.material(), blockToQueueForSpawn.tag(), isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
-		                			continue;
-		    					}
-		    					else if(blockToQueueForSpawn.material().equals(bo3SurfaceBlock))
-		    					{
-		    						blockAbove = world.getMaterial(blockToQueueForSpawn.x(), blockToQueueForSpawn.y() + 1, blockToQueueForSpawn.z(), chunkBeingPopulated);
-		    						if(blockAbove != null && (blockAbove.isSolid() || blockAbove.isLiquid()))
-		    						{
-			                			blockToQueueForSpawn.blockContainer = biomeConfig.surfaceAndGroundControl.getGroundBlockAtHeight(world, biomeConfig, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z()).blockContainer();	    							    							
-		    						} else {
-			                			blockToQueueForSpawn.blockContainer = biomeConfig.surfaceAndGroundControl.getSurfaceBlockAtHeight(world, biomeConfig, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z()).blockContainer();
-		    						}
-	
-		                			if(blockToQueueForSpawn.material().isAir())
-		                			{
-		                                if(blockToQueueForSpawn.y() < biomeConfig.waterLevelMax)
-		                                {
-		                                	blockToQueueForSpawn.blockContainer = MaterialHelper.WATER.blockContainer();
-		                                } else {
-		                                	blockToQueueForSpawn.blockContainer = doBiomeConfigReplaceBlocks ? block.material().parseWithBiomeAndHeight(world, biomeConfig, blockToQueueForSpawn.y()).blockContainer() : block.blockContainer;
-		                                }
-		                			}
-		                			setBlock(world, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z(), blockToQueueForSpawn.material(), blockToQueueForSpawn.tag(), isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
-		                			continue;
-		    					}
-		    				}
-		    				
-							// Don't spawn torches underwater
-		    				if(
-								spawnUnderWater && 
-								blockToQueueForSpawn.material().isMaterial(DefaultMaterial.TORCH) && 
-								world.getMaterial(blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z(), chunkBeingPopulated).isLiquid()
-							)
-		    				{
-		    					continue;
-		    				}
-							setBlock(world, blockToQueueForSpawn.x(), blockToQueueForSpawn.y(), blockToQueueForSpawn.z(), blockToQueueForSpawn.material(), blockToQueueForSpawn.tag(), isStructureAtSpawn, chunkBeingPopulated, biomeConfig, doBiomeConfigReplaceBlocks);
-						} else {
-							outOfBounds = true;
-						}
-					}
+	    				int wx = x + block.x();
+	    				int wy = y + block.y();
+	    				int wz = z + block.z();
+	    				LocalMaterialData placeMat = block.material();
+	    				NamedBinaryTag placeTag = block.tag();
+	    				if((wx >> 4) == targetCx && (wz >> 4) == targetCz)
+	    				{
+	    					if(replaceWithBiomeBlocks)
+	    					{
+	    						if(placeMat.equals(bo3GroundBlock))
+	    						{
+	    							placeMat = biomeConfig.surfaceAndGroundControl.getGroundBlockAtHeight(world, biomeConfig, wx, wy, wz);
+	    							setBlock(world, wx, wy, wz, placeMat, placeTag, isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
+	    							continue;
+	    						}
+	    						else if(placeMat.equals(bo3StoneBlock))
+	    						{
+	    							placeMat = biomeConfig.getStoneBlockReplaced(world, wy);
+	    							setBlock(world, wx, wy, wz, placeMat, placeTag, isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
+	    							continue;
+	    						}
+	    						else if(placeMat.equals(bo3SurfaceBlock))
+	    						{
+	    							blockAbove = world.getMaterial(wx, wy + 1, wz, chunkBeingPopulated);
+	    							if(blockAbove != null && (blockAbove.isSolid() || blockAbove.isLiquid()))
+	    								placeMat = biomeConfig.surfaceAndGroundControl.getGroundBlockAtHeight(world, biomeConfig, wx, wy, wz);
+	    							else
+	    								placeMat = biomeConfig.surfaceAndGroundControl.getSurfaceBlockAtHeight(world, biomeConfig, wx, wy, wz);
+	    							if(placeMat.isAir())
+	    							{
+	    								if(wy < biomeConfig.waterLevelMax)
+	    									placeMat = MaterialHelper.WATER;
+	    								else
+	    									placeMat = doBiomeConfigReplaceBlocks ? block.material().parseWithBiomeAndHeight(world, biomeConfig, wy) : block.material();
+	    							}
+	    							setBlock(world, wx, wy, wz, placeMat, placeTag, isStructureAtSpawn, chunkBeingPopulated, biomeConfig, false);
+	    							continue;
+	    						}
+	    					}
+	    					if(spawnUnderWater && placeMat.isMaterial(DefaultMaterial.TORCH) && world.getMaterial(wx, wy, wz, chunkBeingPopulated).isLiquid())
+	    					{
+	    						continue;
+	    					}
+	    					setBlock(world, wx, wy, wz, placeMat, placeTag, isStructureAtSpawn, chunkBeingPopulated, biomeConfig, doBiomeConfigReplaceBlocks);
+	    				} else {
+	    					outOfBounds = true;
+	    				}
+	    			}
 	        	}
 	        }
 	        if(outOfBounds)

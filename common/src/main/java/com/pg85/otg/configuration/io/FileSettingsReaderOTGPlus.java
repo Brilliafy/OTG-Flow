@@ -12,6 +12,8 @@ import com.pg85.otg.util.helpers.StringHelper;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
@@ -158,11 +160,24 @@ public class FileSettingsReaderOTGPlus implements SettingsReaderOTGPlus
         return lines;
     }
 
+    private static String toLowerIfNeeded(String s)
+    {
+        for (int i = 0; i < s.length(); i++)
+        {
+            char c = s.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || c >= 128)
+            {
+                return s.toLowerCase(Locale.ROOT);
+            }
+        }
+        return s;
+    }
+
     @Override
     public <S> S getSetting(Setting<S> setting, S defaultValue)
     {
         // Try reading the setting from the file
-        StringOnLine stringWithLineNumber = this.settingsCache.get(setting.getName().toLowerCase());
+        StringOnLine stringWithLineNumber = this.settingsCache.get(toLowerIfNeeded(setting.getName()));
         if (stringWithLineNumber != null)
         {
             String stringValue = stringWithLineNumber.string;
@@ -189,7 +204,7 @@ public class FileSettingsReaderOTGPlus implements SettingsReaderOTGPlus
     @Override
     public boolean hasSetting(Setting<?> setting)
     {
-        if (settingsCache.containsKey(setting.getName().toLowerCase()))
+        if (settingsCache.containsKey(toLowerIfNeeded(setting.getName())))
         {
             return true;
         }
@@ -221,22 +236,46 @@ public class FileSettingsReaderOTGPlus implements SettingsReaderOTGPlus
             return;
         }
 
-        try(BufferedReader reader = Files.newBufferedReader(path))
+        int bufSize = 8192;
+        try
+        {
+            long fileSize = Files.size(path);
+            if (fileSize > 0L)
+            {
+                bufSize = (int) Math.max(2048L, Math.min(65536L, fileSize));
+            }
+        }
+        catch (IOException ignored)
+        {
+        }
+
+        try(BufferedReader reader = new BufferedReader(
+                new InputStreamReader(Files.newInputStream(path), StandardCharsets.UTF_8), bufSize))
         {
             int lineNumber = 0;
             String line;
             while((line = reader.readLine()) != null)
             {
                 lineNumber++;
+                if(line.isEmpty())
+                {
+                    continue;
+                }
+                char first = line.charAt(0);
+                if(first == '#' || first == '<')
+                {
+                    // Comment, ignore without trim() allocation
+                    continue;
+                }
                 line = line.trim();
                 if(line.isEmpty())
                 {
                     // Empty line, ignore
                     continue;
                 }
-                if(line.startsWith("#") || line.startsWith("<"))
+                if(line.charAt(0) == '#' || line.charAt(0) == '<')
                 {
-                    // Comment, ignore
+                    // Indented comment, ignore
                     continue;
                 }
 

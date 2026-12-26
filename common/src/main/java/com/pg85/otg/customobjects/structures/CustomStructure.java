@@ -56,17 +56,17 @@ public abstract class CustomStructure
         return result;
     }
 
-    public HashSet<ModDataFunction<?>> getModData()
+    public Set<ModDataFunction<?>> getModData()
     {
         return modDataManager.modData;
     }
 
-    public HashSet<SpawnerFunction<?>> getSpawnerData()
+    public Set<SpawnerFunction<?>> getSpawnerData()
     {
         return spawnerManager.spawnerData;
     }
 
-    public HashSet<ParticleFunction<?>> getParticleData()
+    public Set<ParticleFunction<?>> getParticleData()
     {
         return particlesManager.particleData;
     }

@@ -103,10 +103,9 @@ public class SmallLakeGen extends Resource
         // y = floor
         y -= 4;
         
-        material = material.parseForWorld(world);
+        LocalMaterialData effectiveMaterial = this.material.parseForWorld(world);
 
         // TODO: Why on earth would this be necessary or useful?
-        synchronized (BooleanBuffer)
         {
         	LocalMaterialData localMaterialData;
         	LocalMaterialData localMaterialData2;
@@ -171,7 +170,7 @@ public class SmallLakeGen extends Resource
                                 return;
                             }
                             localMaterialData2 = world.getMaterial(x + j, y + i2, z + i1, chunkBeingPopulated);
-                            if ((i2 < 4) && (localMaterialData == null || !localMaterialData.isSolid()) && (localMaterialData2 == null || !material.matches(localMaterialData2)))
+                            if ((i2 < 4) && (localMaterialData == null || !localMaterialData.isSolid()) && (localMaterialData2 == null || !effectiveMaterial.matches(localMaterialData2)))
                             {
                                 return;
                             }
@@ -188,7 +187,7 @@ public class SmallLakeGen extends Resource
                     {
                         if (BooleanBuffer[((j * 16 + i1) * 8 + i2)])
                         {
-                            world.setBlock(x + j, y + i2, z + i1, material, null, chunkBeingPopulated, false);
+                            world.setBlock(x + j, y + i2, z + i1, effectiveMaterial, null, chunkBeingPopulated, false);
                             BooleanBuffer[((j * 16 + i1) * 8 + i2)] = false;
                         }
                     }

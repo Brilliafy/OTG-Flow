@@ -16,11 +16,66 @@ import java.util.Random;
 public class TreeGen extends Resource
 {
     private final List<Integer> treeChances;
+    private final int[] treeChancesArr;
     private final List<String> treeNames;
-    private CustomObject[] treeObjects;
-    private int[] treeObjectMinChances;
-    private int[] treeObjectMaxChances;
-    private boolean treesLoaded = false;
+    private volatile CustomObject[] treeObjects;
+    private volatile int[] treeObjectMinChances;
+    private volatile int[] treeObjectMaxChances;
+    private volatile boolean treesLoaded = false;
+
+    // Lock-free TreeGen sub-phase profiling (read by WorldFlow Diag via reflection).
+    public static final java.util.concurrent.atomic.LongAdder PROF_CALLS = new java.util.concurrent.atomic.LongAdder();
+    public static final java.util.concurrent.atomic.LongAdder PROF_SUCCESS = new java.util.concurrent.atomic.LongAdder();
+    public static final java.util.concurrent.atomic.LongAdder PROF_NANOS = new java.util.concurrent.atomic.LongAdder();
+    public static final java.util.concurrent.atomic.AtomicLong PROF_MAX_NANOS = new java.util.concurrent.atomic.AtomicLong();
+    public static volatile String PROF_SLOWEST_TREE = "none";
+    // Per-tree lock-free stats: [calls, ok, totalNanos]
+    private static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.LongAdder[]> PROF_BY_TREE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static java.util.concurrent.atomic.LongAdder[] treeStats(String name)
+    {
+        java.util.concurrent.atomic.LongAdder[] arr = PROF_BY_TREE.get(name);
+        if (arr == null && PROF_BY_TREE.size() < 512)
+        {
+            arr = PROF_BY_TREE.computeIfAbsent(name, k -> new java.util.concurrent.atomic.LongAdder[] {
+                    new java.util.concurrent.atomic.LongAdder(),
+                    new java.util.concurrent.atomic.LongAdder(),
+                    new java.util.concurrent.atomic.LongAdder()
+            });
+        }
+        return arr;
+    }
+
+    public static String snapshotTreeMetrics()
+    {
+        long calls = PROF_CALLS.sum();
+        long ok = PROF_SUCCESS.sum();
+        long ms = PROF_NANOS.sum() / 1_000_000L;
+        double avg = calls > 0 ? (PROF_NANOS.sum() / 1_000_000.0) / calls : 0.0;
+        StringBuilder top = new StringBuilder();
+        if (!PROF_BY_TREE.isEmpty())
+        {
+            java.util.List<java.util.Map.Entry<String, java.util.concurrent.atomic.LongAdder[]>> list =
+                    new java.util.ArrayList<>(PROF_BY_TREE.entrySet());
+            list.sort((a, b) -> Long.compare(b.getValue()[2].sum(), a.getValue()[2].sum()));
+            int limit = Math.min(5, list.size());
+            top.append(" top=[");
+            for (int i = 0; i < limit; i++)
+            {
+                if (i > 0) top.append(", ");
+                java.util.Map.Entry<String, java.util.concurrent.atomic.LongAdder[]> e = list.get(i);
+                java.util.concurrent.atomic.LongAdder[] v = e.getValue();
+                top.append(e.getKey()).append(':')
+                        .append(v[2].sum() / 1_000_000L).append("ms(")
+                        .append(v[1].sum()).append('/').append(v[0].sum()).append(')');
+            }
+            top.append(']');
+        }
+        return String.format(java.util.Locale.ROOT,
+                "calls=%d ok=%d tot=%dms avg=%.2fms max=%.1fms slowest=%s%s",
+                calls, ok, ms, avg, PROF_MAX_NANOS.get() / 1_000_000.0, PROF_SLOWEST_TREE, top.toString());
+    }
 
     public TreeGen(BiomeConfig biomeConfig, List<String> args) throws InvalidConfigException
     {
@@ -37,6 +92,12 @@ public class TreeGen extends Resource
             treeNames.add(args.get(i));
             treeChances.add(readInt(args.get(i + 1), 1, 100));
         }
+        int[] chances = new int[treeChances.size()];
+        for (int i = 0; i < chances.length; i++)
+        {
+            chances[i] = treeChances.get(i);
+        }
+        treeChancesArr = chances;
     }
 
     @Override
@@ -111,63 +172,66 @@ public class TreeGen extends Resource
 	// TODO: Could this cause problems for developer mode / flushcache, trees not updating during a session?
     private void loadTrees(String worldName)
     {
-    	if(!treesLoaded)
-    	{
-    		treesLoaded = true;
-    		
-		    treeObjects = new CustomObject[treeNames.size()];
-		    treeObjectMinChances = new int[treeNames.size()];
-		    treeObjectMaxChances = new int[treeNames.size()];
-	    	
-	    	for (int treeNumber = 0; treeNumber < treeNames.size(); treeNumber++)
-	    	{
-	        	String treeName = treeNames.get(treeNumber);
-	        	CustomObject tree = null;
-				int minHeight = -1;
-				int maxHeight = -1;
-	
-			    treeObjectMinChances[treeNumber] = minHeight;
-			    treeObjectMaxChances[treeNumber] = maxHeight;
-				
-	        	if(treeName.contains("("))
-	        	{
-	        		String[] params = treeName.replace(")", "").split("\\(");
-	        		treeName = params[0];
-	        		tree = OTG.getCustomObjectManager().getGlobalObjects().getObjectByName(treeName, worldName);
-	        		treeObjects[treeNumber] = tree;    		    
-	                if(tree == null)
-	                {
-	            		if(OTG.getPluginConfig().spawnLog)
-	            		{
-	            			OTG.log(LogMarker.WARN, "Error: Could not find BO3 for Tree, BO3: " + treeNames.get(treeNumber));
-	            		}
-	            		continue;
-	                }                    
-	        		
-	    			params = params[1].split(";");
-	    			String sMinHeight = params[0].toLowerCase().replace("minheight=", "");
-	    			String sMaxHeight = params[1].toLowerCase().replace("maxheight=", "");   			
-	    			try
-	    			{
-	        			minHeight = Integer.parseInt(sMinHeight);
-	        			maxHeight = Integer.parseInt(sMaxHeight);
-	        		    treeObjectMinChances[treeNumber] = minHeight;
-	        		    treeObjectMaxChances[treeNumber] = maxHeight;        			
-	    			} catch(NumberFormatException ex) {  }
-	        	} else {
-	        		tree = OTG.getCustomObjectManager().getGlobalObjects().getObjectByName(treeName, worldName);                
-	    		    treeObjects[treeNumber] = tree;
-	        		if(tree == null)
-	                {
-	            		if(OTG.getPluginConfig().spawnLog)
-	            		{
-	            			OTG.log(LogMarker.WARN, "Error: Could not find BO3 for Tree, BO3: " + treeNames.get(treeNumber));
-	            		}
-	            		continue;
-	                }
-	        	}
-	    	}
-    	}
+        if (this.treesLoaded)
+        {
+            return;
+        }
+        synchronized (this)
+        {
+            if (this.treesLoaded)
+            {
+                return;
+            }
+            int count = this.treeNames.size();
+            CustomObject[] objects = new CustomObject[count];
+            int[] minChances = new int[count];
+            int[] maxChances = new int[count];
+            for (int treeNumber = 0; treeNumber < count; treeNumber++)
+            {
+                String treeName = this.treeNames.get(treeNumber);
+                int minHeight = -1;
+                int maxHeight = -1;
+                minChances[treeNumber] = minHeight;
+                maxChances[treeNumber] = maxHeight;
+                CustomObject tree;
+                if (treeName.contains("("))
+                {
+                    String[] params = treeName.replace(")", "").split("\\(");
+                    treeName = params[0];
+                    tree = OTG.getCustomObjectManager().getGlobalObjects().getObjectByName(treeName, worldName);
+                    objects[treeNumber] = tree;
+                    if (tree == null)
+                    {
+                        if (OTG.getPluginConfig().spawnLog)
+                        {
+                            OTG.log(LogMarker.WARN, "Error: Could not find BO3 for Tree, BO3: " + this.treeNames.get(treeNumber));
+                        }
+                        continue;
+                    }
+                    params = params[1].split(";");
+                    String sMinHeight = params[0].toLowerCase().replace("minheight=", "");
+                    String sMaxHeight = params[1].toLowerCase().replace("maxheight=", "");
+                    try
+                    {
+                        minChances[treeNumber] = Integer.parseInt(sMinHeight);
+                        maxChances[treeNumber] = Integer.parseInt(sMaxHeight);
+                    } catch (NumberFormatException ignored)
+                    {
+                    }
+                } else {
+                    tree = OTG.getCustomObjectManager().getGlobalObjects().getObjectByName(treeName, worldName);
+                    objects[treeNumber] = tree;
+                    if (tree == null && OTG.getPluginConfig().spawnLog)
+                    {
+                        OTG.log(LogMarker.WARN, "Error: Could not find BO3 for Tree, BO3: " + this.treeNames.get(treeNumber));
+                    }
+                }
+            }
+            this.treeObjects = objects;
+            this.treeObjectMinChances = minChances;
+            this.treeObjectMaxChances = maxChances;
+            this.treesLoaded = true;
+        }
     }
     
     @Override
@@ -177,22 +241,50 @@ public class TreeGen extends Resource
     	
     	loadTrees(world.getName());
     	
+    	final int[] chances = this.treeChancesArr;
+    	final CustomObject[] objs = this.treeObjects;
+    	final int[] minH = this.treeObjectMinChances;
+    	final int[] maxH = this.treeObjectMaxChances;
+    	final int count = chances.length;
+    	final int baseX = chunkCoord.getBlockXCenter();
+    	final int baseZ = chunkCoord.getBlockZCenter();
+
         for (int i = 0; i < frequency; i++)
         {        	
-            for (int treeNumber = 0; treeNumber < treeNames.size(); treeNumber++)
+            for (int treeNumber = 0; treeNumber < count; treeNumber++)
             {           	            
-                if (random.nextInt(100) < treeChances.get(treeNumber))
+                if (random.nextInt(100) < chances[treeNumber])
                 {                	
-                    int x = chunkCoord.getBlockXCenter() + random.nextInt(ChunkCoordinate.CHUNK_SIZE);
-                    int z = chunkCoord.getBlockZCenter() + random.nextInt(ChunkCoordinate.CHUNK_SIZE);               	
+                    int x = baseX + random.nextInt(ChunkCoordinate.CHUNK_SIZE);
+                    int z = baseZ + random.nextInt(ChunkCoordinate.CHUNK_SIZE);               	
                     
-                    CustomObject tree = treeObjects[treeNumber];
-                    // Min/Max == -1 means use bo2/bo3 internal min/max height, otherwise use the optional min/max height defined with Tree()
-            		if(tree != null && tree.spawnAsTree(world, random, x, z, treeObjectMinChances[treeNumber], treeObjectMaxChances[treeNumber], chunkCoord))
-            		{
-    	                // Success!
-    	                break;
-            		}
+                    CustomObject tree = objs[treeNumber];
+                    if (tree != null)
+                    {
+                        PROF_CALLS.increment();
+                        long t0 = System.nanoTime();
+                        boolean spawned = tree.spawnAsTree(world, random, x, z, minH[treeNumber], maxH[treeNumber], chunkCoord);
+                        long dur = System.nanoTime() - t0;
+                        PROF_NANOS.add(dur);
+                        java.util.concurrent.atomic.LongAdder[] ts = treeStats(tree.getName());
+                        if (ts != null)
+                        {
+                            ts[0].increment();
+                            if (spawned) ts[1].increment();
+                            ts[2].add(dur);
+                        }
+                        long prevMax = PROF_MAX_NANOS.get();
+                        if (dur > prevMax && PROF_MAX_NANOS.compareAndSet(prevMax, dur))
+                        {
+                            PROF_SLOWEST_TREE = tree.getName();
+                        }
+                        if (spawned)
+                        {
+                            PROF_SUCCESS.increment();
+                            // Success!
+                            break;
+                        }
+                    }
                 }
             }
         }    		

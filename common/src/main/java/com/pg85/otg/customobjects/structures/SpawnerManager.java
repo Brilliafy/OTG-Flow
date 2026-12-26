@@ -1,6 +1,8 @@
 package com.pg85.otg.customobjects.structures;
 
 import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import com.pg85.otg.customobjects.bofunctions.SpawnerFunction;
 import com.pg85.otg.util.ChunkCoordinate;
@@ -8,7 +10,7 @@ import com.pg85.otg.util.bo3.Rotation;
 
 public class SpawnerManager
 {
-	public HashSet<SpawnerFunction<?>> spawnerData = new HashSet<SpawnerFunction<?>>();
+	public Set<SpawnerFunction<?>> spawnerData = ConcurrentHashMap.newKeySet();
 	
 	// TODO: Only used for BO4's, create BO4SpawnerManager?
     public void spawnSpawners(SpawnerFunction<?>[] spawnerDataInObject, CustomStructureCoordinate coordObject, ChunkCoordinate chunkCoordinate)

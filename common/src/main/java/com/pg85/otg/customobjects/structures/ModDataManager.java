@@ -1,6 +1,8 @@
 package com.pg85.otg.customobjects.structures;
 
 import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import com.pg85.otg.customobjects.bofunctions.ModDataFunction;
 import com.pg85.otg.util.ChunkCoordinate;
@@ -8,7 +10,7 @@ import com.pg85.otg.util.bo3.Rotation;
 
 public class ModDataManager
 {
-	public HashSet<ModDataFunction<?>> modData = new HashSet<ModDataFunction<?>>();
+	public Set<ModDataFunction<?>> modData = ConcurrentHashMap.newKeySet();
 	
 	// TODO: Only used for BO4's, create BO4ModDataManager?
     public void spawnModData(ModDataFunction<?>[] blockDataInObject, CustomStructureCoordinate coordObject, ChunkCoordinate chunkCoordinate)

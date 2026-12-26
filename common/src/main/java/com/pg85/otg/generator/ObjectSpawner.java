@@ -38,21 +38,27 @@ import com.pg85.otg.logging.LogMarker;
 import com.pg85.otg.network.ConfigProvider;
 import com.pg85.otg.util.ChunkCoordinate;
 import com.pg85.otg.util.bo3.Rotation;
+import com.pg85.otg.util.helpers.RandomHelper;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Random;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantLock;
+
 
 public class ObjectSpawner
 {
-	// Locking objects / checks to prevent populate running on multiple threads,
-	// or when the world is waiting for an opportunity to save.
-	public final Lock lock = new ReentrantLock();
+	// Populate runs concurrently; a tiny monitor only guards the active counter increment
+	// and save gate (no worker-worker serialization, no spin/park polling).
+	private final Object saveMonitor = new Object();
+	private int activePopulations = 0;
+	// Stock public fields kept for third-party OTG mixins/ASM (FermiumMixins shadows
+	// `processing`, `world`, `saveRequired`; other mods may inspect the lock flags).
+	public Object lockingObject = new Object();
+	public boolean populating = false;
 	public boolean processing = false;
-	public boolean saveRequired;
-	//
+	public boolean saving = false;
+	private final ThreadLocal<Boolean> wfProcessing = ThreadLocal.withInitial(() -> Boolean.FALSE);
+	public volatile boolean saveRequired;
 	
     private final LocalWorld world;
     private final Random rand;
@@ -65,37 +71,158 @@ public class ObjectSpawner
         this.world = localWorld;
     }
 
+    private final java.util.concurrent.atomic.AtomicInteger wfActivePopulations =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private final java.util.concurrent.atomic.AtomicBoolean wfSaving =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private boolean beginPopulate()
+    {
+        // Lock-free fast path: zero monitor acquisition on 99.99% of chunk populates.
+        if (!this.wfSaving.get())
+        {
+            this.wfActivePopulations.incrementAndGet();
+            if (!this.wfSaving.get())
+            {
+                return true;
+            }
+            if (this.wfActivePopulations.decrementAndGet() == 0)
+            {
+                synchronized (this.saveMonitor)
+                {
+                    this.saveMonitor.notifyAll();
+                }
+            }
+        }
+        synchronized (this.saveMonitor)
+        {
+            while (this.saving)
+            {
+                try
+                {
+                    this.saveMonitor.wait();
+                }
+                catch (InterruptedException e)
+                {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            this.wfActivePopulations.incrementAndGet();
+            return true;
+        }
+    }
+
+    private void endPopulate()
+    {
+        if (this.wfActivePopulations.decrementAndGet() == 0 && this.wfSaving.get())
+        {
+            synchronized (this.saveMonitor)
+            {
+                this.saveMonitor.notifyAll();
+            }
+        }
+    }
+
+    /** Sets the save gate, drains active populates, then returns true; timeout returns false. */
+    public boolean beginSave(long timeoutMs)
+    {
+        long deadline = System.currentTimeMillis() + Math.max(1L, timeoutMs);
+        synchronized (this.saveMonitor)
+        {
+            while (this.saving)
+            {
+                long remain = deadline - System.currentTimeMillis();
+                if (remain <= 0L) return false;
+                try
+                {
+                    this.saveMonitor.wait(remain);
+                }
+                catch (InterruptedException e)
+                {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            this.saving = true;
+            this.wfSaving.set(true);
+            while (this.wfActivePopulations.get() > 0 || this.activePopulations > 0)
+            {
+                long remain = deadline - System.currentTimeMillis();
+                if (remain <= 0L)
+                {
+                    this.saving = false;
+                    this.wfSaving.set(false);
+                    this.saveMonitor.notifyAll();
+                    return false;
+                }
+                try
+                {
+                    this.saveMonitor.wait(remain);
+                }
+                catch (InterruptedException e)
+                {
+                    this.saving = false;
+                    this.wfSaving.set(false);
+                    this.saveMonitor.notifyAll();
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    public void endSave()
+    {
+        synchronized (this.saveMonitor)
+        {
+            this.saving = false;
+            this.wfSaving.set(false);
+            this.saveMonitor.notifyAll();
+        }
+    }
+
     public void populate(ChunkCoordinate chunkCoord)
     {
-        lock.lock();
+        if (!beginPopulate())
+        {
+            return;
+        }
         try
         {
-            if(!this.processing)
+            this.saveRequired = true;
+            boolean recursive = Boolean.TRUE.equals(this.wfProcessing.get());
+            this.wfProcessing.set(Boolean.TRUE);
+            boolean prevProcessing = this.processing;
+            this.processing = true;
+            try
             {
-                this.processing = true;
-
-                // Cache all biomes in the are being populated (2x2 chunks)
-                this.world.cacheBiomesForPopulation(chunkCoord);
-                doPopulate(chunkCoord);
-
-                this.processing = false;
-            }
-            else
-            {
-                // Don't use the population chunk biome cache during cascading chunk generation
-                this.world.invalidatePopulationBiomeCache();
-                doPopulate(chunkCoord);
-
-                OTG.log(LogMarker.INFO, "Cascading chunk generation detected.");
-                if(OTG.getPluginConfig().developerMode)
+                if (!recursive)
                 {
-                    OTG.log(LogMarker.INFO, Arrays.toString(Thread.currentThread().getStackTrace()));
+                    // Cache all biomes in the area being populated (2x2 chunks)
+                    this.world.cacheBiomesForPopulation(chunkCoord);
                 }
+                else
+                {
+                    this.world.invalidatePopulationBiomeCache();
+                    if (OTG.getPluginConfig().developerMode)
+                    {
+                        OTG.log(LogMarker.INFO, "Cascading chunk generation detected.");
+                        OTG.log(LogMarker.INFO, Arrays.toString(Thread.currentThread().getStackTrace()));
+                    }
+                }
+                doPopulate(chunkCoord);
+            }
+            finally
+            {
+                this.processing = prevProcessing;
+                this.wfProcessing.set(Boolean.FALSE);
             }
         }
         finally
         {
-            lock.unlock();
+            endPopulate();
         }
 
 		// Resource spawning may have changed terrain dramatically, update 
@@ -126,13 +253,12 @@ public class ObjectSpawner
         // Use BO4 logic for BO4 worlds
 		if(this.world.isBo4Enabled())
 		{
-			// Plot BO4's for all 4 chunks being populated, so we can be sure the chunks have
-			// had a chance to be plotted before being populated. We'll spawn BO4's after 
-			// ores and lakes, but before any other resources.
-			this.world.getStructureCache().plotBo4Structures(this.rand, ChunkCoordinate.fromChunkCoords(chunkCoord.getChunkX() + 1, chunkCoord.getChunkZ()));
-			this.world.getStructureCache().plotBo4Structures(this.rand, ChunkCoordinate.fromChunkCoords(chunkCoord.getChunkX(), chunkCoord.getChunkZ() + 1));
-			this.world.getStructureCache().plotBo4Structures(this.rand, ChunkCoordinate.fromChunkCoords(chunkCoord.getChunkX() + 1, chunkCoord.getChunkZ() + 1));
-			this.world.getStructureCache().plotBo4Structures(this.rand, chunkCoord);
+			// DETERMINISTIC_PARALLEL: coordinate-seeded per-chunk plotting (no carry-over RNG).
+			this.rand.setSeed(chunkSeed(chunkCoord));
+			plotBo4Deterministic(ChunkCoordinate.fromChunkCoords(chunkCoord.getChunkX() + 1, chunkCoord.getChunkZ()));
+			plotBo4Deterministic(ChunkCoordinate.fromChunkCoords(chunkCoord.getChunkX(), chunkCoord.getChunkZ() + 1));
+			plotBo4Deterministic(ChunkCoordinate.fromChunkCoords(chunkCoord.getChunkX() + 1, chunkCoord.getChunkZ() + 1));
+			plotBo4Deterministic(chunkCoord);
 
 	        ChunkCoordinate spawnChunk = this.world.getSpawnChunk();
 
@@ -162,7 +288,7 @@ public class ObjectSpawner
 							{
 								y = this.worldConfig.spawnPointY;
 							}
-							else y = (int) (((BO3)customObject).getSettings().minHeight + (Math.random() * (((BO3)customObject).getSettings().maxHeight - ((BO3)customObject).getSettings().minHeight)));
+							else y = (int) (((BO3)customObject).getSettings().minHeight + (this.rand.nextDouble() * (((BO3)customObject).getSettings().maxHeight - ((BO3)customObject).getSettings().minHeight)));
 	        			}
 
 	        			y += ((BO3)customObject).getSettings().spawnHeightOffset;
@@ -200,7 +326,7 @@ public class ObjectSpawner
 			OTG.firePopulationEndEvent(world, rand, hasVillage, chunkCoord);
 
 		} else {
-
+	        this.rand.setSeed(chunkSeed(chunkCoord));
 	        // Get the random generator
 	        long resourcesSeed = this.worldConfig.resourcesSeed != 0L ? this.worldConfig.resourcesSeed : this.world.getSeed();
 	        this.rand.setSeed(resourcesSeed);
@@ -236,7 +362,7 @@ public class ObjectSpawner
 							{
 								y = this.worldConfig.spawnPointY;
 							}
-							else y = (int) (((BO3)customObject).getSettings().minHeight + (Math.random() * (((BO3)customObject).getSettings().maxHeight - ((BO3)customObject).getSettings().minHeight)));
+							else y = (int) (((BO3)customObject).getSettings().minHeight + (this.rand.nextDouble() * (((BO3)customObject).getSettings().maxHeight - ((BO3)customObject).getSettings().minHeight)));
 	        			}
 
 	        			y += ((BO3)customObject).getSettings().spawnHeightOffset;
@@ -393,6 +519,21 @@ public class ObjectSpawner
 
 		// Replace blocks 
 		this.world.replaceBlocks(chunkCoord);
+	}
+
+	private long chunkSeed(ChunkCoordinate chunkCoord)
+	{
+		long resourcesSeed = this.worldConfig.resourcesSeed != 0L ? this.worldConfig.resourcesSeed : this.world.getSeed();
+		long l1 = (resourcesSeed * 6364136223846793005L + 1442695040888963407L) | 1L;
+		long l2 = (l1 * 6364136223846793005L + 1442695040888963407L) | 1L;
+		return chunkCoord.getChunkX() * l1 + chunkCoord.getChunkZ() * l2 ^ resourcesSeed;
+	}
+
+	private void plotBo4Deterministic(ChunkCoordinate chunkCoord)
+	{
+		Random plotRandom = RandomHelper.getRandomForCoords(
+				chunkCoord.getChunkX() * 16 + 8, chunkCoord.getChunkZ() * 16 + 7, this.world.getSeed());
+		this.world.getStructureCache().plotBo4Structures(plotRandom, chunkCoord);
 	}
 
 	private void spawnBO4(ChunkCoordinate chunkCoord, ChunkCoordinate chunkBeingPopulated)

@@ -21,6 +21,7 @@ import com.pg85.otg.util.bo3.Rotation;
 import com.pg85.otg.util.helpers.RandomHelper;
 import java.util.*;
 import java.util.Map.Entry;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class BO4CustomStructure extends CustomStructure
 {	
@@ -28,11 +29,13 @@ public class BO4CustomStructure extends CustomStructure
 	public SmoothingAreaGenerator smoothingAreaManager = new SmoothingAreaGenerator();
     private boolean isStructureAtSpawn = false;
     private int branchesTried = 0;    
-    private Stack<BranchDataItem> AllBranchesBranchData = new Stack<BranchDataItem>();
+    private LinkedHashSet<BranchDataItem> AllBranchesBranchData = new LinkedHashSet<BranchDataItem>();
     private HashMap<ChunkCoordinate, ArrayList<BranchDataItem>> AllBranchesBranchDataByChunk = new HashMap<ChunkCoordinate, ArrayList<BranchDataItem>>();
 	private HashMap<String, ArrayList<ChunkCoordinate>> AllBranchesBranchDataByName = new HashMap<String, ArrayList<ChunkCoordinate>>(); // Used to find distance between branches and branch groups
+	private HashMap<String, HashMap<ChunkCoordinate, Integer>> AllBranchesBranchDataByNameCounts = new HashMap<String, HashMap<ChunkCoordinate, Integer>>();
 	private HashMap<String, HashMap<ChunkCoordinate, ArrayList<Integer>>> AllBranchesBranchDataByGroup = new HashMap<String, HashMap<ChunkCoordinate, ArrayList<Integer>>>(); // Used to find distance between branches and branch groups
     private HashSet<Integer> AllBranchesBranchDataHash = new HashSet<Integer>();
+    private HashMap<String, Boolean> canSpawnStartInBiomeCache;
     private boolean SpawningCanOverrideBranches = false;
     private int Cycle = 0;
     private BranchDataItem currentSpawningRequiredChildrenForOptionalBranch;
@@ -46,9 +49,35 @@ public class BO4CustomStructure extends CustomStructure
     public boolean startChunkBlockChecksDone = false;
 
     // Stores all the branches of this branching structure that should spawn along with the chunkcoordinates they should spawn in
-    public Map<ChunkCoordinate, Stack<BO4CustomStructureCoordinate>> objectsToSpawn = new HashMap<ChunkCoordinate, Stack<BO4CustomStructureCoordinate>>();
-    // TODO: Make sure this never becomes an issue for memory usage. 
-    public Map<ChunkCoordinate, String> ObjectsToSpawnInfo = new HashMap<ChunkCoordinate, String>();    
+    public Map<ChunkCoordinate, Stack<BO4CustomStructureCoordinate>> objectsToSpawn = new ConcurrentHashMap<ChunkCoordinate, Stack<BO4CustomStructureCoordinate>>();
+    // Computed lazily in getObjectsToSpawnInfo(ChunkCoordinate) to avoid eager string churn.
+    public Map<ChunkCoordinate, String> ObjectsToSpawnInfo = new ConcurrentHashMap<ChunkCoordinate, String>();
+
+    public String getObjectsToSpawnInfo(ChunkCoordinate chunkCoord)
+    {
+        String cached = this.ObjectsToSpawnInfo.get(chunkCoord);
+        if (cached != null)
+        {
+            return cached;
+        }
+        Stack<BO4CustomStructureCoordinate> list = this.objectsToSpawn.get(chunkCoord);
+        if (list == null || list.isEmpty())
+        {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder(64);
+        sb.append("Branches in chunk X").append(chunkCoord.getChunkX())
+          .append(" Z").append(chunkCoord.getChunkZ()).append(" : ");
+        for (int i = 0; i < list.size(); i++)
+        {
+            if (i > 0) sb.append(", ");
+            CustomStructureCoordinate c = list.get(i);
+            sb.append(c.getObject().getName()).append(':').append(c.getRotation());
+        }
+        String result = sb.toString();
+        this.ObjectsToSpawnInfo.put(chunkCoord, result);
+        return result;
+    }    
     
 	// Branches:
     // BO4 structures are rasterized and split into 16x16 chunks, each BO4 containing the blocks for one chunk. Branch syntax is used to glue all the 
@@ -136,7 +165,7 @@ public class BO4CustomStructure extends CustomStructure
     public BO4CustomStructure(LocalWorld world, BO4CustomStructureCoordinate structureStart, Map<ChunkCoordinate, Stack<BO4CustomStructureCoordinate>> objectsToSpawn, Map<ChunkCoordinate, ArrayList<SmoothingAreaLine>> smoothingAreasToSpawn, int minY)
     {
     	this(world, structureStart);
-    	this.objectsToSpawn = objectsToSpawn;
+    	this.objectsToSpawn = new ConcurrentHashMap<ChunkCoordinate, Stack<BO4CustomStructureCoordinate>>(objectsToSpawn);
     	this.smoothingAreaManager.fillSmoothingLineCaches(smoothingAreasToSpawn);
     	this.minY = minY;
     }
@@ -161,6 +190,7 @@ public class BO4CustomStructure extends CustomStructure
 
         this.start = start;
         this.random = RandomHelper.getRandomForCoords(start.getX() + 8, start.getY(), start.getZ() + 7, world.getSeed());
+        this.worldRandom = RandomHelper.getRandomForCoords(start.getX() + 8, start.getZ() + 7, world.getSeed());
     }
     
     public BO4CustomStructure(LocalWorld world, BO4CustomStructureCoordinate start, boolean isStructureAtSpawn, ArrayList<String> targetBiomes, ChunkCoordinate chunkBeingPopulated)
@@ -174,6 +204,7 @@ public class BO4CustomStructure extends CustomStructure
 
         this.start = start;
         this.random = RandomHelper.getRandomForCoords(start.getX() + 8, start.getY(), start.getZ() + 7, world.getSeed());
+        this.worldRandom = RandomHelper.getRandomForCoords(start.getX() + 8, start.getZ() + 7, world.getSeed());
 
 		long startTime = System.currentTimeMillis();
 
@@ -194,37 +225,35 @@ public class BO4CustomStructure extends CustomStructure
 
 		for(Entry<ChunkCoordinate, Stack<BO4CustomStructureCoordinate>> chunkCoordSet : objectsToSpawn.entrySet())
 		{
-			if(chunkCoordSet.getValue() != null)
+			Stack<BO4CustomStructureCoordinate> list = chunkCoordSet.getValue();
+			if(list != null && list.size() > 1)
 			{
-				String structureInfo = "";
-				for(CustomStructureCoordinate customObjectCoord : chunkCoordSet.getValue())
-				{
-					structureInfo += customObjectCoord.getObject().getName() + ":" + customObjectCoord.getRotation() + ", ";
-				}
-				if(structureInfo.length() > 0)
-				{
-					structureInfo = structureInfo.substring(0,  structureInfo.length() - 2);
-					ObjectsToSpawnInfo.put(chunkCoordSet.getKey(), "Branches in chunk X" + chunkCoordSet.getKey().getChunkX() + " Z" + chunkCoordSet.getKey().getChunkZ() + " : " + structureInfo);
-				}
-			}
-		}
-		
-		for(Entry<ChunkCoordinate, Stack<BO4CustomStructureCoordinate>> chunkCoordSet : objectsToSpawn.entrySet())
-		{
-			if(chunkCoordSet.getValue() != null)
-			{
+				HashMap<String, ArrayList<BO4CustomStructureCoordinate>> byName = null;
 	        	// Don't spawn BO4's that have been overriden because of replacesBO4
-	        	for (CustomStructureCoordinate coordObject : chunkCoordSet.getValue())
+	        	for (int i = 0; i < list.size(); i++)
 	        	{
+	        		CustomStructureCoordinate coordObject = list.get(i);
 	        		BO4Config objectConfig = ((BO4)coordObject.getObject()).getConfig();
 	        		if(objectConfig.replacesBO3Branches.size() > 0)
 	        		{
+	        			if (byName == null)
+	        			{
+	        				byName = new HashMap<String, ArrayList<BO4CustomStructureCoordinate>>(list.size() * 2);
+	        				for (int j = 0; j < list.size(); j++)
+	        				{
+	        					BO4CustomStructureCoordinate c = list.get(j);
+	        					String n = ((BO4)c.getObject()).getName();
+	        					byName.computeIfAbsent(n, k -> new ArrayList<BO4CustomStructureCoordinate>()).add(c);
+	        				}
+	        			}
 	        			for(String BO3ToReplace : objectConfig.replacesBO3Branches)
 	        			{
-	        				for (BO4CustomStructureCoordinate coordObjectToReplace : chunkCoordSet.getValue())
+	        				ArrayList<BO4CustomStructureCoordinate> candidates = byName.get(BO3ToReplace);
+	        				if (candidates != null)
 	        				{
-	        					if(((BO4)coordObjectToReplace.getObject()).getName().equals(BO3ToReplace))
+	        					for (int k = 0; k < candidates.size(); k++)
 	        					{
+	        						BO4CustomStructureCoordinate coordObjectToReplace = candidates.get(k);
 	        						if(checkCollision(coordObject, coordObjectToReplace))
 	        						{
 	        							coordObjectToReplace.isSpawned = true;
@@ -352,7 +381,7 @@ public class BO4CustomStructure extends CustomStructure
 			} else {
 				if(config.maxHeight != config.minHeight)
 				{
-					startY = (short) (config.minHeight + new Random().nextInt(config.maxHeight - config.minHeight));
+					startY = (short) (config.minHeight + RandomHelper.getRandomForCoords(centerX, centerZ, world.getSeed()).nextInt(config.maxHeight - config.minHeight));
 				} else {
 					startY = (short) config.minHeight;
 				}
@@ -583,6 +612,7 @@ public class BO4CustomStructure extends CustomStructure
     	        AllBranchesBranchData.clear();
     	        AllBranchesBranchDataByChunk.clear();
     	    	AllBranchesBranchDataByName.clear();
+    	    	AllBranchesBranchDataByNameCounts.clear();
     	    	AllBranchesBranchDataByGroup.clear();
     	        AllBranchesBranchDataHash.clear();
     			
@@ -605,6 +635,7 @@ public class BO4CustomStructure extends CustomStructure
         AllBranchesBranchData.clear();
         AllBranchesBranchDataByChunk.clear();
     	AllBranchesBranchDataByName.clear();
+    	AllBranchesBranchDataByNameCounts.clear();
     	AllBranchesBranchDataByGroup.clear();
         AllBranchesBranchDataHash.clear();
     }
@@ -781,7 +812,7 @@ public class BO4CustomStructure extends CustomStructure
 	        			smoothRadius = 0;
 	        		}
 
-	        		Stack<BranchDataItem> collidingBranches = null;
+	        		ArrayList<BranchDataItem> collidingBranches = null;
 	        		if(canSpawn)
 	        		{
 	        			if(!minimumSize && world.chunkHasDefaultStructure(this.worldRandom, childBranchDataItem.chunkCoordinate))
@@ -1251,77 +1282,71 @@ public class BO4CustomStructure extends CustomStructure
 
     private boolean checkBranchFrequency(BranchDataItem childBranchDataItem, BO4 bo3)
     {
-    	boolean branchFrequencyPassed = true;
         // Check if no other branch of the same type (filename) is within the minimum radius (branch frequency)
 		int radius = bo3.getConfig().branchFrequency;
 		if(radius > 0)
 		{
-			float distanceBetweenBranches = 0;
-			
-			ArrayList<ChunkCoordinate> chunkCoords = AllBranchesBranchDataByName.get(bo3.getName());
-			if(chunkCoords != null)
+			HashMap<ChunkCoordinate, Integer> counts = AllBranchesBranchDataByNameCounts.get(bo3.getName());
+			if(counts != null && !counts.isEmpty())
 			{
-            	// Check BO3 frequency
-       			for(ChunkCoordinate cachedChunk : chunkCoords)
-    			{
-                    // Find distance between two points
-       				distanceBetweenBranches = (int)Math.floor(Math.sqrt(Math.pow(childBranchDataItem.chunkCoordinate.getChunkX() - cachedChunk.getChunkX(), 2) + Math.pow(childBranchDataItem.chunkCoordinate.getChunkZ() - cachedChunk.getChunkZ(), 2)));
-                    if (distanceBetweenBranches <= radius)
-                    {
-                    	// Other branch of the same type is too nearby, cannot spawn here!
-                    	branchFrequencyPassed = false;
-                        break;
-                    }
-    			}				
+				int cx = childBranchDataItem.chunkCoordinate.getChunkX();
+				int cz = childBranchDataItem.chunkCoordinate.getChunkZ();
+				long limit = (long) radius + 1L;
+				long limitSq = limit * limit;
+				for(ChunkCoordinate cachedChunk : counts.keySet())
+				{
+					long dx = (long) cx - cachedChunk.getChunkX();
+					long dz = (long) cz - cachedChunk.getChunkZ();
+					if (dx * dx + dz * dz < limitSq)
+					{
+						return false;
+					}
+				}
 			}
 		}
-		return branchFrequencyPassed;
+		return true;
 	}
 
     private boolean checkBranchFrequencyGroups(BranchDataItem childBranchDataItem, BO4 bo3)
     {	
-    	boolean branchFrequencyGroupsPassed = true;
 		// Check if no other branches that are a member of the same branch frequency group as this branch are within the minimum radius (branch group frequency)
 		if(bo3.getConfig().branchFrequencyGroups.size() > 0)
 		{
-	    	int radius = bo3.getConfig().branchFrequency;
-        	float distanceBetweenStructures = 0;
-        	int cachedChunkRadius = 0;
-        	ChunkCoordinate cachedChunk = null;
+        	int cx = childBranchDataItem.chunkCoordinate.getChunkX();
+        	int cz = childBranchDataItem.chunkCoordinate.getChunkZ();
         	for(Entry<String, Integer> entry : bo3.getConfig().branchFrequencyGroups.entrySet())
         	{
         		HashMap<ChunkCoordinate, ArrayList<Integer>> spawnedStructure = AllBranchesBranchDataByGroup.get(entry.getKey());
         		if(spawnedStructure != null)
         		{
+        			int myRadius = entry.getValue().intValue();
         			for(Entry<ChunkCoordinate, ArrayList<Integer>> cachedChunkEntry : spawnedStructure.entrySet())
         			{
-        				cachedChunk = cachedChunkEntry.getKey();
-        				cachedChunkRadius = 0;
-        				for(Integer integer : cachedChunkEntry.getValue())
+        				ChunkCoordinate cachedChunk = cachedChunkEntry.getKey();
+        				int cachedChunkRadius = 0;
+        				ArrayList<Integer> vals = cachedChunkEntry.getValue();
+        				for(int i = 0; i < vals.size(); i++)
         				{
-        					if(integer.intValue() > cachedChunkRadius)
+        					int v = vals.get(i).intValue();
+        					if(v > cachedChunkRadius)
         					{
-        						cachedChunkRadius = integer.intValue();	
+        						cachedChunkRadius = v;
         					}
         				}
-        				radius = entry.getValue().intValue() >= cachedChunkRadius ? entry.getValue().intValue() : cachedChunkRadius;
-                        // Find distance between two points
-        				distanceBetweenStructures = (int)Math.floor(Math.sqrt(Math.pow(childBranchDataItem.chunkCoordinate.getChunkX() - cachedChunk.getChunkX(), 2) + Math.pow(childBranchDataItem.chunkCoordinate.getChunkZ() - cachedChunk.getChunkZ(), 2)));
-                        if (distanceBetweenStructures <= radius)
-                        {
-	    					// Branch with same branchFrequencyGroup was closer than branchFrequencyGroup's frequency in chunks, don't spawn
-                        	branchFrequencyGroupsPassed = false;
-                        	break;
-                        }
-        			}
-        			if(!branchFrequencyGroupsPassed)
-        			{
-        				break;
+        				int radius = myRadius >= cachedChunkRadius ? myRadius : cachedChunkRadius;
+        				if (radius < 0) continue;
+        				long dx = (long) cx - cachedChunk.getChunkX();
+        				long dz = (long) cz - cachedChunk.getChunkZ();
+        				long limit = (long) radius + 1L;
+        				if (dx * dx + dz * dz < limit * limit)
+        				{
+        					return false;
+        				}
         			}
         		}
         	}
 		}
-		return branchFrequencyGroupsPassed;
+		return true;
 	}
     
 	private boolean checkMustBeBelowOther(BranchDataItem childBranchDataItem)
@@ -1809,13 +1834,13 @@ public class BO4CustomStructure extends CustomStructure
 			AllBranchesBranchDataByChunk.put(branchData.chunkCoordinate, branchDataItemStack);
 		}
 
-		ArrayList<ChunkCoordinate> sameNameBo3s = AllBranchesBranchDataByName.get(branchData.branch.bo3Name);
-		if(sameNameBo3s == null)
+		HashMap<ChunkCoordinate, Integer> nameCounts = AllBranchesBranchDataByNameCounts.get(branchData.branch.bo3Name);
+		if (nameCounts == null)
 		{
-			sameNameBo3s = new ArrayList<ChunkCoordinate>();
-			AllBranchesBranchDataByName.put(branchData.branch.bo3Name, sameNameBo3s);
+			nameCounts = new HashMap<ChunkCoordinate, Integer>();
+			AllBranchesBranchDataByNameCounts.put(branchData.branch.bo3Name, nameCounts);
 		}
-		sameNameBo3s.add(branchData.chunkCoordinate);
+		nameCounts.merge(branchData.chunkCoordinate, 1, Integer::sum);
 			
 		// Get branch groups
 		for(Entry<String, Integer> entry : bo3.getConfig().branchFrequencyGroups.entrySet())
@@ -1850,11 +1875,20 @@ public class BO4CustomStructure extends CustomStructure
 			{
 				AllBranchesBranchDataByChunk.remove(branchDataItem.chunkCoordinate);
 			}
-			ArrayList<ChunkCoordinate> allCoordsForBo3 = AllBranchesBranchDataByName.get(branchDataItem.branch.bo3Name);
-			allCoordsForBo3.remove(branchDataItem.chunkCoordinate);
-			if(allCoordsForBo3.size() == 0)
+			HashMap<ChunkCoordinate, Integer> nameCounts = AllBranchesBranchDataByNameCounts.get(branchDataItem.branch.bo3Name);
+			if (nameCounts != null)
 			{
-				AllBranchesBranchDataByName.remove(branchDataItem.branch.bo3Name);
+				Integer prev = nameCounts.get(branchDataItem.chunkCoordinate);
+				if (prev == null || prev.intValue() <= 1)
+				{
+					nameCounts.remove(branchDataItem.chunkCoordinate);
+					if (nameCounts.isEmpty())
+					{
+						AllBranchesBranchDataByNameCounts.remove(branchDataItem.branch.bo3Name);
+					}
+				} else {
+					nameCounts.put(branchDataItem.chunkCoordinate, prev.intValue() - 1);
+				}
 			}
 			for(Entry<String, Integer> entry : ((BO4)branchDataItem.branch.getObject()).getConfig().branchFrequencyGroups.entrySet())
 			{
@@ -1873,9 +1907,43 @@ public class BO4CustomStructure extends CustomStructure
 		}
 	}
 
+    private boolean canSpawnStartInBiome(LocalBiome localBiome)
+    {
+        if (this.canSpawnStartInBiomeCache == null)
+        {
+            this.canSpawnStartInBiomeCache = new HashMap<String, Boolean>();
+        }
+        String bName = localBiome.getName();
+        Boolean cached = this.canSpawnStartInBiomeCache.get(bName);
+        if (cached != null)
+        {
+            return cached.booleanValue();
+        }
+        String startName = this.start.getObject().getName();
+        boolean canSpawn = false;
+        BiomeConfig biomeConfig3 = localBiome.getBiomeConfig();
+        if (biomeConfig3 != null)
+        {
+            for (CustomStructureGen res : biomeConfig3.getCustomStructures())
+            {
+                for (String bo3Name : res.objectNames)
+                {
+                    if (bo3Name.equals(startName))
+                    {
+                        canSpawn = true;
+                        break;
+                    }
+                }
+                if (canSpawn) break;
+            }
+        }
+        this.canSpawnStartInBiomeCache.put(bName, Boolean.valueOf(canSpawn));
+        return canSpawn;
+    }
+
 	// Returns null if the branch cannot spawn in the given biome or if there's another BO4 structure in the chunk, otherwise returns colliding branches. 
 	// CanOverride branches never collide with other branches, but may be unable to spawn if there's not enough space for smoothing areas.
-    private Stack<BranchDataItem> checkSpawnRequirementsAndCollisions(BranchDataItem branchData, boolean minimumSize, LocalWorld world, ArrayList<String> targetBiomes)
+    private ArrayList<BranchDataItem> checkSpawnRequirementsAndCollisions(BranchDataItem branchData, boolean minimumSize, LocalWorld world, ArrayList<String> targetBiomes)
     {
     	CustomStructureCoordinate coordObject = branchData.branch;
 
@@ -1897,33 +1965,8 @@ public class BO4CustomStructure extends CustomStructure
 		    // Check if the structure can spawn in this biome
     		else if(!isStructureAtSpawn)
 		    {
-		    	ArrayList<String> biomeStructures;
-
             	LocalBiome biome3 = world.getBiome(branchData.chunkCoordinate.getChunkX() * 16 + 8, branchData.chunkCoordinate.getChunkZ() * 16 + 7);
-                BiomeConfig biomeConfig3 = biome3.getBiomeConfig();
-                // Get Bo3's for this biome
-                ArrayList<String> structuresToSpawn = new ArrayList<String>();
-                for (CustomStructureGen res : biomeConfig3.getCustomStructures())
-                {
-            		for(String bo3Name : res.objectNames)
-            		{
-            			structuresToSpawn.add(bo3Name);
-            		}
-                }
-
-                biomeStructures = structuresToSpawn;
-
-                boolean canSpawnHere = false;
-                for(String structureToSpawn : biomeStructures)
-                {
-                	if(structureToSpawn.equals(this.start.getObject().getName()))
-                	{
-                		canSpawnHere = true;
-                		break;
-                	}
-                }
-
-                if(!canSpawnHere)
+                if(!canSpawnStartInBiome(biome3))
 				{
                 	return null;
 				}
@@ -1937,13 +1980,19 @@ public class BO4CustomStructure extends CustomStructure
 	    	if(smoothRadius > 0)
 	        {
 	        	// get all chunks within smoothRadius and check structureCache for collisions
-	    		double radiusInChunks = Math.ceil((smoothRadius) / (double)16);
-	        	for(int x = branchData.chunkCoordinate.getChunkX() - (int)radiusInChunks; x <= branchData.chunkCoordinate.getChunkX() + radiusInChunks; x++)
+	    		int radiusInChunks = (int) Math.ceil(smoothRadius / 16.0);
+	    		long limit = (long) radiusInChunks + 1L;
+	    		long limitSq = limit * limit;
+	    		int bcx = branchData.chunkCoordinate.getChunkX();
+	    		int bcz = branchData.chunkCoordinate.getChunkZ();
+	        	for(int x = bcx - radiusInChunks; x <= bcx + radiusInChunks; x++)
 	        	{
-	            	for(int z = branchData.chunkCoordinate.getChunkZ() - (int)radiusInChunks; z <= branchData.chunkCoordinate.getChunkZ() + radiusInChunks; z++)
+	            	long dx = (long) bcx - x;
+	            	long dxSq = dx * dx;
+	            	for(int z = bcz - radiusInChunks; z <= bcz + radiusInChunks; z++)
 	            	{
-	            		double distanceBetweenStructures = Math.floor((float) Math.sqrt(Math.pow(branchData.chunkCoordinate.getChunkX() - x, 2) + Math.pow(branchData.chunkCoordinate.getChunkZ() - z, 2)));
-	            		if(distanceBetweenStructures <= radiusInChunks)
+	            		long dz = (long) bcz - z;
+	            		if(dxSq + dz * dz < limitSq)
 	            		{
 	            		    // Check if any other structures in world are in this chunk
 	            			if(world.getStructureCache().isChunkOccupied(world, ChunkCoordinate.fromChunkCoords(x,z)))
@@ -1967,34 +2016,8 @@ public class BO4CustomStructure extends CustomStructure
 	                		}
 	                		else if(!isStructureAtSpawn)
 	            			{
-		            		    // Check if the structure can spawn in this biome
-		            			ArrayList<String> biomeStructures;
-
 	        	            	LocalBiome biome3 = world.getBiome(x * 16 + 8, z * 16 + 7);
-	        	                BiomeConfig biomeConfig3 = biome3.getBiomeConfig();
-	        	                // Get Bo3's for this biome
-	        	                ArrayList<String> structuresToSpawn = new ArrayList<String>();
-	        	                for (CustomStructureGen res : biomeConfig3.getCustomStructures())
-	        	                {
-	        	            		for(String bo3Name : res.objectNames)
-	        	            		{
-	        	            			structuresToSpawn.add(bo3Name);
-	        	            		}
-	        	                }
-
-	        	                biomeStructures = structuresToSpawn;
-
-		                        boolean canSpawnHere = false;
-		                        for(String structureToSpawn : biomeStructures)
-		                        {
-		                        	if(structureToSpawn.equals(this.start.getObject().getName()))
-		                        	{
-		                        		canSpawnHere = true;
-		                        		break;
-		                        	}
-		                        }
-
-		                        if(!canSpawnHere)
+		                        if(!canSpawnStartInBiome(biome3))
 		        				{
 		                        	return null;
 		        				}
@@ -2006,31 +2029,23 @@ public class BO4CustomStructure extends CustomStructure
     	}
 
     	// collidingObjects are only used for size > 0 check and to see if this branch tried to spawn on top of its parent
-    	Stack<BranchDataItem> collidingObjects = new Stack<BranchDataItem>();
+    	ArrayList<BranchDataItem> collidingObjects = new ArrayList<BranchDataItem>();
     	
         if(!((BO4) coordObject.getObject()).getConfig().canOverride)
         {
-	        Stack<BranchDataItem> existingBranches = new Stack<BranchDataItem>();
-	        if(AllBranchesBranchDataByChunk.containsKey(branchData.chunkCoordinate))
+	        ArrayList<BranchDataItem> byChunk = AllBranchesBranchDataByChunk.get(branchData.chunkCoordinate);
+	        if(byChunk != null && !byChunk.isEmpty())
 	        {
-	        	for(BranchDataItem existingBranchData : AllBranchesBranchDataByChunk.get(branchData.chunkCoordinate))
+	        	for(int i = 0; i < byChunk.size(); i++)
 		        {
-		        	if(branchData.chunkCoordinate.equals(existingBranchData.chunkCoordinate) && !((BO4)existingBranchData.branch.getObject()).getConfig().canOverride)
+		        	BranchDataItem existingBranchData = byChunk.get(i);
+		        	if(branchData.chunkCoordinate.equals(existingBranchData.chunkCoordinate)
+		        			&& !((BO4)existingBranchData.branch.getObject()).getConfig().canOverride
+		        			&& checkCollision(coordObject, existingBranchData.branch))
 		        	{
-		        		existingBranches.add(existingBranchData);
+		        		collidingObjects.add(existingBranchData);
 		        	}
 		        }
-	        }
-
-	        if (existingBranches.size() > 0)
-	        {
-	        	for (BranchDataItem cachedBranch : existingBranches)
-	        	{
-	        		if(checkCollision(coordObject, cachedBranch.branch))
-	        		{
-	        			collidingObjects.add(cachedBranch);
-	        		}
-	        	}
 	        }
         }
 
@@ -2043,52 +2058,73 @@ public class BO4CustomStructure extends CustomStructure
         return world.getConfigs().getWorldConfig().disableBedrock ? startY >= 0 : startY > 0;
     }
     
+    private static int rotJustifiedX(int x, int z, int rotations)
+    {
+        switch (rotations & 3)
+        {
+            case 1: return 15 - z;
+            case 2: return 15 - x;
+            case 3: return z;
+            default: return x;
+        }
+    }
+
+    private static int rotJustifiedZ(int x, int z, int rotations)
+    {
+        switch (rotations & 3)
+        {
+            case 1: return x;
+            case 2: return 15 - z;
+            case 3: return 15 - x;
+            default: return z;
+        }
+    }
+
     private boolean checkCollision(CustomStructureCoordinate branchData1Branch, CustomStructureCoordinate branchData2Branch)
     {
-    	if(
-			!((BO4)branchData1Branch.getObject()).isCollidable() ||
-			!((BO4)branchData2Branch.getObject()).isCollidable()
-		)
+    	BO4 b1 = (BO4) branchData1Branch.getObject();
+    	BO4 b2 = (BO4) branchData2Branch.getObject();
+    	if (!b1.isCollidable() || !b2.isCollidable())
     	{
     		return false;
     	}
 
-    	// minX/maxX/minZ/maxZ are always positive.
+    	BO4Config c1 = b1.getConfig();
+    	int r1 = branchData1Branch.getRotation().getRotationId();
+    	int minX1 = c1.getminX(), minY1 = c1.getminY(), minZ1 = c1.getminZ();
+    	int maxX1 = c1.getmaxX(), maxY1 = c1.getmaxY(), maxZ1 = c1.getmaxZ();
+    	int r1MinX = rotJustifiedX(minX1, minZ1, r1), r1MinZ = rotJustifiedZ(minX1, minZ1, r1);
+    	int r1MaxX = rotJustifiedX(maxX1, maxZ1, r1), r1MaxZ = rotJustifiedZ(maxX1, maxZ1, r1);
 
-    	CustomStructureCoordinate branchData1BranchMinRotated = BO4CustomStructureCoordinate.getRotatedBO3CoordsJustified(((BO4)branchData1Branch.getObject()).getConfig().getminX(), ((BO4)branchData1Branch.getObject()).getConfig().getminY(), ((BO4)branchData1Branch.getObject()).getConfig().getminZ(), branchData1Branch.getRotation());
-    	CustomStructureCoordinate branchData1BranchMaxRotated = BO4CustomStructureCoordinate.getRotatedBO3CoordsJustified(((BO4)branchData1Branch.getObject()).getConfig().getmaxX(),((BO4)branchData1Branch.getObject()).getConfig().getmaxY(), ((BO4)branchData1Branch.getObject()).getConfig().getmaxZ(), branchData1Branch.getRotation());
+    	int b1x = branchData1Branch.getX(), b1y = branchData1Branch.getY(), b1z = branchData1Branch.getZ();
+        int startX = b1x + Math.min(r1MinX, r1MaxX);
+        int endX = b1x + Math.max(r1MinX, r1MaxX);
+        int startY = b1y + Math.min(minY1, maxY1);
+        int endY = b1y + Math.max(minY1, maxY1);
+        int startZ = b1z + Math.min(r1MinZ, r1MaxZ);
+        int endZ = b1z + Math.max(r1MinZ, r1MaxZ);
 
-        int startX = branchData1Branch.getX() + Math.min(branchData1BranchMinRotated.getX(),branchData1BranchMaxRotated.getX());
-        int endX = branchData1Branch.getX() + Math.max(branchData1BranchMinRotated.getX(),branchData1BranchMaxRotated.getX());
-        int startY = branchData1Branch.getY() + Math.min(branchData1BranchMinRotated.getY(),branchData1BranchMaxRotated.getY());
-        int endY = branchData1Branch.getY() + Math.max(branchData1BranchMinRotated.getY(),branchData1BranchMaxRotated.getY());
-        int startZ = branchData1Branch.getZ() + Math.min(branchData1BranchMinRotated.getZ(),branchData1BranchMaxRotated.getZ());
-        int endZ = branchData1Branch.getZ() + Math.max(branchData1BranchMinRotated.getZ(),branchData1BranchMaxRotated.getZ());
+        BO4Config c2 = b2.getConfig();
+    	int r2 = branchData2Branch.getRotation().getRotationId();
+    	int minX2 = c2.getminX(), minY2 = c2.getminY(), minZ2 = c2.getminZ();
+    	int maxX2 = c2.getmaxX(), maxY2 = c2.getmaxY(), maxZ2 = c2.getmaxZ();
+    	int r2MinX = rotJustifiedX(minX2, minZ2, r2), r2MinZ = rotJustifiedZ(minX2, minZ2, r2);
+    	int r2MaxX = rotJustifiedX(maxX2, maxZ2, r2), r2MaxZ = rotJustifiedZ(maxX2, maxZ2, r2);
 
-        CustomStructureCoordinate branchData2BranchMinRotated = BO4CustomStructureCoordinate.getRotatedBO3CoordsJustified(((BO4)branchData2Branch.getObject()).getConfig().getminX(), ((BO4)branchData2Branch.getObject()).getConfig().getminY(), ((BO4)branchData2Branch.getObject()).getConfig().getminZ(), branchData2Branch.getRotation());
-        CustomStructureCoordinate branchData2BranchMaxRotated = BO4CustomStructureCoordinate.getRotatedBO3CoordsJustified(((BO4)branchData2Branch.getObject()).getConfig().getmaxX(), ((BO4) branchData2Branch.getObject()).getConfig().getmaxY(), ((BO4)branchData2Branch.getObject()).getConfig().getmaxZ(), branchData2Branch.getRotation());
+    	int b2x = branchData2Branch.getX(), b2y = branchData2Branch.getY(), b2z = branchData2Branch.getZ();
+        int cachedBranchStartX = b2x + Math.min(r2MinX, r2MaxX);
+        int cachedBranchEndX = b2x + Math.max(r2MinX, r2MaxX);
+        int cachedBranchStartY = b2y + Math.min(minY2, maxY2);
+        int cachedBranchEndY = b2y + Math.max(minY2, maxY2);
+        int cachedBranchStartZ = b2z + Math.min(r2MinZ, r2MaxZ);
+        int cachedBranchEndZ = b2z + Math.max(r2MinZ, r2MaxZ);
 
-        int cachedBranchStartX = branchData2Branch.getX() + Math.min(branchData2BranchMinRotated.getX(),branchData2BranchMaxRotated.getX());
-        int cachedBranchEndX = branchData2Branch.getX() + Math.max(branchData2BranchMinRotated.getX(),branchData2BranchMaxRotated.getX());
-        int cachedBranchStartY = branchData2Branch.getY() + Math.min(branchData2BranchMinRotated.getY(),branchData2BranchMaxRotated.getY());
-        int cachedBranchEndY = branchData2Branch.getY() + Math.max(branchData2BranchMinRotated.getY(),branchData2BranchMaxRotated.getY());
-        int cachedBranchStartZ = branchData2Branch.getZ() + Math.min(branchData2BranchMinRotated.getZ(),branchData2BranchMaxRotated.getZ());
-        int cachedBranchEndZ = branchData2Branch.getZ() + Math.max(branchData2BranchMinRotated.getZ(),branchData2BranchMaxRotated.getZ());
-
-        if (
-    		cachedBranchEndX >= startX &&
+        return cachedBranchEndX >= startX &&
     		cachedBranchStartX <= endX &&
     		cachedBranchEndY >= startY &&
     		cachedBranchStartY <= endY &&
     		cachedBranchEndZ >= startZ &&
-    		cachedBranchStartZ <= endZ
-		)
-        {
-            // Structures' bounding boxes are overlapping
-            return true;
-        }
-
-    	return false;
+    		cachedBranchStartZ <= endZ;
     }
 
     /**
@@ -2123,6 +2159,11 @@ public class BO4CustomStructure extends CustomStructure
         {
             return;
         }    
+        // Per-chunk coordinate-seeded RNG: no shared structure Random across parallel chunks.
+        final Random chunkSpawnRandom = RandomHelper.getRandomForCoords(
+                this.start.getX() * 31 + chunkCoordinate.getChunkX(),
+                this.start.getZ() * 31 + chunkCoordinate.getChunkZ(),
+                world.getSeed());
     	
         // Get all BO3's that should spawn in the given chunk, if any
         // Note: The given chunk may not necessarily be the chunkCoordinate of this.Start
@@ -2155,7 +2196,7 @@ public class BO4CustomStructure extends CustomStructure
                 if (
             		!((BO4)coordObject.getObject()).trySpawnAt(
         				world, 
-        				random,
+        				chunkSpawnRandom,
         				coordObject.getRotation(),
         				chunkCoordinate, 
         				coordObject.x, 
@@ -2205,7 +2246,7 @@ public class BO4CustomStructure extends CustomStructure
                 if (
             		!((BO4)coordObject.getObject()).trySpawnAt(
         				world, 
-        				random, 
+        				chunkSpawnRandom, 
         				coordObject.getRotation(),
         				chunkCoordinate, 
         				coordObject.x, 

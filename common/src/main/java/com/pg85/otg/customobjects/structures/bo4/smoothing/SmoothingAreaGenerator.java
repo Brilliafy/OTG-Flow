@@ -6,6 +6,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Stack;
 import java.util.Map.Entry;
+import java.util.concurrent.ConcurrentHashMap;
 
 import com.pg85.otg.common.BlockContainer;
 import com.pg85.otg.common.LocalMaterialData;
@@ -23,7 +24,7 @@ public class SmoothingAreaGenerator
 { 
     // A smoothing area is drawn around all outer blocks (or blocks neighbouring air) on the lowest layer of blocks in each BO3 of this branching structure that has a SmoothRadius set greater than 0.
 	// Holds all unspawned smoothing area lines per chunk.
-	public Map<ChunkCoordinate, ArrayList<SmoothingAreaLine>> smoothingAreasToSpawn = new HashMap<ChunkCoordinate, ArrayList<SmoothingAreaLine>>();	
+	public Map<ChunkCoordinate, ArrayList<SmoothingAreaLine>> smoothingAreasToSpawn = new ConcurrentHashMap<ChunkCoordinate, ArrayList<SmoothingAreaLine>>();	
     private Map<ChunkCoordinate, ArrayList<SmoothingAreaLine>> smoothingAreasToSpawnPerLineDestination = new HashMap<ChunkCoordinate, ArrayList<SmoothingAreaLine>>();
 	   
     public ArrayList<ChunkCoordinate> getSmoothingAreaChunkCoords()
@@ -954,43 +955,13 @@ public class SmoothingAreaGenerator
     		// cutting lines should never be below their origin
 			if(smoothingBeginAndEndPoints.finalDestinationPointY == -1)
 			{
+				// Compute locally per line: no cross-chunk cache mutation while other chunks of
+				// the same structure spawn in parallel. Value is identical per coordinate.
 				smoothingBeginAndEndPoints.finalDestinationPointY = (short)world.getHighestBlockYAt(
 					smoothingBeginAndEndPoints.finalDestinationPointX, 
 					smoothingBeginAndEndPoints.finalDestinationPointZ, 
 					true, false, true, true, true, null
 				);
-				
-				// Set the y coord for every smoothing line that uses this coord as an end point, so we don't have to do multiple height checks.
-				destinationCoords = ChunkCoordinate.fromChunkCoords(smoothingBeginAndEndPoints.finalDestinationPointX, smoothingBeginAndEndPoints.finalDestinationPointZ);
-				smoothingAreaLinesAtEndPoint = this.smoothingAreasToSpawnPerLineDestination.get(destinationCoords);
-				if(smoothingAreaLinesAtEndPoint != null) // smoothingAreaLinesAtEndPoint can be null when Pitman deletes and re-generates region files (sigh).
-				{			
-					for(SmoothingAreaLine lineAtEndPoint : new ArrayList<SmoothingAreaLine>(smoothingAreaLinesAtEndPoint))
-					{
-						if(
-							lineAtEndPoint.finalDestinationPointX == smoothingBeginAndEndPoints.finalDestinationPointX &&
-							lineAtEndPoint.finalDestinationPointZ == smoothingBeginAndEndPoints.finalDestinationPointZ
-						)
-						{
-							lineAtEndPoint.finalDestinationPointY = smoothingBeginAndEndPoints.finalDestinationPointY;
-
-							// Make the cache self-cleaning, clear the line from the cache, we won't be needing it anymore.
-							smoothingAreaLinesAtEndPoint.remove(lineAtEndPoint);
-							if(smoothingAreaLinesAtEndPoint.isEmpty())
-							{
-								this.smoothingAreasToSpawnPerLineDestination.remove(destinationCoords);
-							}
-							
-							// Mark the structure cache chunk region for saving (structure start region is also marked at the end of bo4 spawnForChunk)
-							world.getStructureCache().markRegionForSaving(
-								ChunkCoordinate.fromBlockCoords(
-									lineAtEndPoint.beginPointX,
-									lineAtEndPoint.beginPointZ
-								).toRegionCoord()
-							);
-						}
-					}
-				}
 			}
 			
 			// Get beginPointY based on position in line

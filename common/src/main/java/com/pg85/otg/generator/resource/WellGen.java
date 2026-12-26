@@ -97,7 +97,7 @@ public class WellGen extends Resource
             --y;
         }
         
-        material = material.parseForWorld(world);
+        LocalMaterialData effectiveMaterial = this.material.parseForWorld(world);
         sourceBlocks.parseForWorld(world);
 
         worldMaterial = world.getMaterial(x, y, z, chunkBeingPopulated);
@@ -132,7 +132,7 @@ public class WellGen extends Resource
             {
                 for (int var9 = -2; var9 <= 2; ++var9)
                 {
-                    world.setBlock(x + j, y + i, z + var9, material, null, chunkBeingPopulated, false);
+                    world.setBlock(x + j, y + i, z + var9, effectiveMaterial, null, chunkBeingPopulated, false);
                 }
             }
         }
@@ -149,7 +149,7 @@ public class WellGen extends Resource
             {
                 if (i == -2 || i == 2 || j == -2 || j == 2)
                 {
-                    world.setBlock(x + i, y + 1, z + j, material, null, chunkBeingPopulated, false);
+                    world.setBlock(x + i, y + 1, z + j, effectiveMaterial, null, chunkBeingPopulated, false);
                 }
             }
         }
@@ -165,7 +165,7 @@ public class WellGen extends Resource
             {
                 if (i == 0 && j == 0)
                 {
-                    world.setBlock(x + i, y + 4, z + j, material, null, chunkBeingPopulated, false);
+                    world.setBlock(x + i, y + 4, z + j, effectiveMaterial, null, chunkBeingPopulated, false);
                 } else {
                     world.setBlock(x + i, y + 4, z + j, slab, null, chunkBeingPopulated, false);
                 }
@@ -174,10 +174,10 @@ public class WellGen extends Resource
 
         for (i = 1; i <= 3; ++i)
         {
-            world.setBlock(x - 1, y + i, z - 1, material, null, chunkBeingPopulated, false);
-            world.setBlock(x - 1, y + i, z + 1, material, null, chunkBeingPopulated, false);
-            world.setBlock(x + 1, y + i, z - 1, material, null, chunkBeingPopulated, false);
-            world.setBlock(x + 1, y + i, z + 1, material, null, chunkBeingPopulated, false);
+            world.setBlock(x - 1, y + i, z - 1, effectiveMaterial, null, chunkBeingPopulated, false);
+            world.setBlock(x - 1, y + i, z + 1, effectiveMaterial, null, chunkBeingPopulated, false);
+            world.setBlock(x + 1, y + i, z - 1, effectiveMaterial, null, chunkBeingPopulated, false);
+            world.setBlock(x + 1, y + i, z + 1, effectiveMaterial, null, chunkBeingPopulated, false);
         }
     }
 }

@@ -6,8 +6,10 @@ import com.pg85.otg.logging.LogMarker;
 
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 
 /**
  * A settings reader that reads from a file.
@@ -93,25 +95,13 @@ public class FileSettingsReader
             return;
         }
 
-        try
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(Files.newInputStream(file.toPath()), StandardCharsets.UTF_8), 65536))
         {
-            settingsReader = new BufferedReader(new FileReader(file));
-            readIntoMap(settings, settingsReader);
+            readIntoMap(settings, reader);
         } catch (IOException e)
         {
             OTG.printStackTrace(LogMarker.FATAL, e);
-        } finally
-        {
-            if (settingsReader != null)
-            {
-                try
-                {
-                    settingsReader.close();
-                } catch (IOException localIOException2)
-                {
-                    OTG.printStackTrace(LogMarker.FATAL, localIOException2);
-                }
-            }
         }
 
     }

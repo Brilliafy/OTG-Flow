@@ -6,12 +6,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Random;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import com.pg85.otg.OTG;
 import com.pg85.otg.common.LocalBiome;
 import com.pg85.otg.common.LocalWorld;
 import com.pg85.otg.configuration.biome.BiomeConfig;
 import com.pg85.otg.customobjects.bo4.BO4;
+import com.pg85.otg.customobjects.bo4.BO4Config;
 import com.pg85.otg.customobjects.structures.CustomStructure;
 import com.pg85.otg.customobjects.structures.CustomStructureCache;
 import com.pg85.otg.customobjects.structures.CustomStructureFileManager;
@@ -26,91 +29,280 @@ import com.pg85.otg.util.bo3.Rotation;
 
 public class CustomStructurePlotter
 {
+	private static final Object PLOTTED_PRESENT = new Object();
+
+	private static int boundedCacheMax() {
+		long maxMb = Math.max(1L, Runtime.getRuntime().maxMemory() / (1024L * 1024L));
+		return (int) Math.max(2048L, Math.min(16384L, maxMb));
+	}
 	// Structurecache holds plotted structures/branches/smoothing areas in unpopulated chunks.
     private final Map<ChunkCoordinate, BO4CustomStructure[][]> bo4StructureCache; // Per region
+    // Flat lock-free pending structure store: one atomic remove-claim per chunk.
+    private final ConcurrentHashMap<ChunkCoordinate, BO4CustomStructure> flatStructures = new ConcurrentHashMap<>();
     
     // plottedChunks holds a chunkcoord for every chunk outside the 
     // pregenerated region that has had its populate method called.
-    // We unfortunately need this because MC can't tell use whether a chunk
-    // has been populated, only whether is has had terraingen done, or if it
-    // is completely done being populated and lit (its neighbours have all spawned).
     private final Map<ChunkCoordinate, PlottedChunksRegion> plottedChunks; // Per region
 
 	// Used to find distance between structures and structure groups, only stores 1 chunk per structure in the 
-	// calculated center of the structure. Does not clean itself when used with the pre-generator and will become 
-	// slower as it fills up, use as little as possible! (can't clean itself because max radius for BO4 groups cannot be known)	
+	// calculated center of the structure.
 	private final Map<String, List<ChunkCoordinate>> spawnedStructuresByName;  // structure name -> start chunk coords. Saved to disk.
 	private final Map<String, Map<ChunkCoordinate, Integer>> spawnedStructuresByGroup; // group name -> Map<ChunkCoord, Radius>. Saved to disk.    
 
-	// Locking objects to ensure plotting code can
-	// never run multiple times asynchronously, or recursively.
-	private final Object processingLock = new Object();
-    private boolean processing = false;
-    //
-    
-	private boolean structurePlottedAtSpawn; // Used by ObjectSpawner to make sure the structureatspawn is plotted first.
+	// One-time spawn-BO4 initialization monitor (never touched again after chunk 1).
+	private final Object spawnPlotMonitor = new Object();
+	// Fallback global monitor for admin /spawn, batch deterministic planning, and huge-radius (>64 chunk) BO4s.
+	private final Object plotWriteMonitor = new Object();
+
+	// Lock-free telemetry counters (read via reflection by WorldFlow Diag).
+	public static final java.util.concurrent.atomic.AtomicLong PLOT_WAIT_NANOS = new java.util.concurrent.atomic.AtomicLong();
+	public static final java.util.concurrent.atomic.AtomicLong PLOT_HOLD_NANOS = new java.util.concurrent.atomic.AtomicLong();
+	public static final java.util.concurrent.atomic.AtomicLong PLOT_MAX_WAIT_NANOS = new java.util.concurrent.atomic.AtomicLong();
+	public static final java.util.concurrent.atomic.AtomicLong PLOT_MAX_HOLD_NANOS = new java.util.concurrent.atomic.AtomicLong();
+	public static final java.util.concurrent.atomic.AtomicLong PLOT_GLOBAL_CALLS = new java.util.concurrent.atomic.AtomicLong();
+	public static final java.util.concurrent.atomic.AtomicLong PLOT_STRIPE_CALLS = new java.util.concurrent.atomic.AtomicLong();
+	public static final java.util.concurrent.atomic.AtomicLong PLOT_FAST_SKIPS = new java.util.concurrent.atomic.AtomicLong();
+	private static final long PLOT_SLOW_LOG_NANOS = 50_000_000L;
+
+	public static String snapshotMetrics() {
+		return String.format(java.util.Locale.ROOT,
+				"g=%d s=%d skip=%d waitTot=%.0fms waitMax=%.1fms holdTot=%.0fms holdMax=%.1fms",
+				PLOT_GLOBAL_CALLS.get(), PLOT_STRIPE_CALLS.get(), PLOT_FAST_SKIPS.get(),
+				PLOT_WAIT_NANOS.get() / 1_000_000.0, PLOT_MAX_WAIT_NANOS.get() / 1_000_000.0,
+				PLOT_HOLD_NANOS.get() / 1_000_000.0, PLOT_MAX_HOLD_NANOS.get() / 1_000_000.0);
+	}
+
+	// 2048-stripe macro-region lock table (16x16 chunks = 256x256 blocks per cell).
+	// 4x smaller cells than 32x32 cut false BO4 lock waits dramatically while preserving
+	// full mutual exclusion via shared canonical ascending stripe order.
+	private static final int PLOT_STRIPE_COUNT = 2048;
+	private static final int PLOT_STRIPE_MASK = PLOT_STRIPE_COUNT - 1;
+	private static final int PLOT_MACRO_SHIFT = 4; // 16 chunks per macro cell
+	private static final int PLOT_SMALL_RADIUS = 16;
+	private static final int PLOT_MEDIUM_RADIUS = 32;
+	private static final int PLOT_MACRO_RADIUS = 64;
+	private final java.util.concurrent.locks.ReentrantLock[] plotStripes = createPlotStripes();
+
+	private static java.util.concurrent.locks.ReentrantLock[] createPlotStripes() {
+		java.util.concurrent.locks.ReentrantLock[] locks = new java.util.concurrent.locks.ReentrantLock[PLOT_STRIPE_COUNT];
+		for (int i = 0; i < PLOT_STRIPE_COUNT; i++) {
+			locks[i] = new java.util.concurrent.locks.ReentrantLock();
+		}
+		return locks;
+	}
+
+	private int[] sortedMacroStripes(int cx, int cz, int cellRadius) {
+		int rx0 = cx >> PLOT_MACRO_SHIFT;
+		int rz0 = cz >> PLOT_MACRO_SHIFT;
+		int side = (cellRadius << 1) + 1;
+		int[] tmp = new int[side * side];
+		int n = 0;
+		for (int dx = -cellRadius; dx <= cellRadius; dx++) {
+			for (int dz = -cellRadius; dz <= cellRadius; dz++) {
+				int rx = rx0 + dx;
+				int rz = rz0 + dz;
+				tmp[n++] = ((rx * 73856093) ^ (rz * 19349663)) & PLOT_STRIPE_MASK;
+			}
+		}
+		java.util.Arrays.sort(tmp);
+		int unique = 0;
+		for (int i = 0; i < n; i++) {
+			if (unique == 0 || tmp[i] != tmp[unique - 1]) {
+				tmp[unique++] = tmp[i];
+			}
+		}
+		return unique == n ? tmp : java.util.Arrays.copyOf(tmp, unique);
+	}
+
+	// O(1) spatial hash indices replacing O(N) CopyOnWriteArrayList/Map scans in frequency checks.
+	private static final class SpatialCoordIndex {
+		private static final int CELL_SHIFT = 5; // 32x32 chunks per bucket
+		private final ConcurrentHashMap<String, ConcurrentHashMap<Long, ConcurrentHashMap<ChunkCoordinate, Integer>>> buckets =
+				new ConcurrentHashMap<>();
+		private final ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger> maxRadius =
+				new ConcurrentHashMap<>();
+
+		private static long cellKey(int cellX, int cellZ) {
+			return (((long) cellX) << 32) | (cellZ & 0xFFFFFFFFL);
+		}
+
+		void clear() {
+			this.buckets.clear();
+			this.maxRadius.clear();
+		}
+
+		void add(String key, ChunkCoordinate coord, int radius) {
+			if (key == null || coord == null) return;
+			int cx = coord.getChunkX();
+			int cz = coord.getChunkZ();
+			ConcurrentHashMap<Long, ConcurrentHashMap<ChunkCoordinate, Integer>> byCell =
+					this.buckets.computeIfAbsent(key, k -> new ConcurrentHashMap<>());
+			ConcurrentHashMap<ChunkCoordinate, Integer> bucket =
+					byCell.computeIfAbsent(cellKey(cx >> CELL_SHIFT, cz >> CELL_SHIFT), k -> new ConcurrentHashMap<>());
+			bucket.merge(coord, radius, Math::max);
+			this.maxRadius.computeIfAbsent(key, k -> new java.util.concurrent.atomic.AtomicInteger(0))
+					.accumulateAndGet(Math.max(0, radius), Math::max);
+		}
+
+		boolean hasWithin(String key, int cx, int cz, int queryRadius, boolean useMaxWithStored) {
+			ConcurrentHashMap<Long, ConcurrentHashMap<ChunkCoordinate, Integer>> byCell = this.buckets.get(key);
+			if (byCell == null || byCell.isEmpty()) return false;
+			java.util.concurrent.atomic.AtomicInteger maxStoredObj = this.maxRadius.get(key);
+			int searchRadius = useMaxWithStored && maxStoredObj != null
+					? Math.max(queryRadius, maxStoredObj.get())
+					: queryRadius;
+			if (searchRadius > 1024) {
+				// Pathological global radius: scan occupied buckets only.
+				for (ConcurrentHashMap<ChunkCoordinate, Integer> bucket : byCell.values()) {
+					if (bucketHasHit(bucket, cx, cz, queryRadius, useMaxWithStored)) return true;
+				}
+				return false;
+			}
+			int minCellX = (cx - searchRadius) >> CELL_SHIFT;
+			int maxCellX = (cx + searchRadius) >> CELL_SHIFT;
+			int minCellZ = (cz - searchRadius) >> CELL_SHIFT;
+			int maxCellZ = (cz + searchRadius) >> CELL_SHIFT;
+			for (int cellX = minCellX; cellX <= maxCellX; cellX++) {
+				for (int cellZ = minCellZ; cellZ <= maxCellZ; cellZ++) {
+					ConcurrentHashMap<ChunkCoordinate, Integer> bucket = byCell.get(cellKey(cellX, cellZ));
+					if (bucket != null && bucketHasHit(bucket, cx, cz, queryRadius, useMaxWithStored)) {
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		private static boolean bucketHasHit(ConcurrentHashMap<ChunkCoordinate, Integer> bucket,
+				int cx, int cz, int queryRadius, boolean useMaxWithStored) {
+			for (Entry<ChunkCoordinate, Integer> e : bucket.entrySet()) {
+				ChunkCoordinate cached = e.getKey();
+				int effRadius = useMaxWithStored ? Math.max(queryRadius, e.getValue().intValue()) : queryRadius;
+				if (effRadius < 0) continue;
+				long dx = (long) cx - cached.getChunkX();
+				long dz = (long) cz - cached.getChunkZ();
+				long limit = (long) effRadius + 1L;
+				// floor(sqrt(dx^2 + dz^2)) <= effRadius iff dx^2 + dz^2 < (effRadius + 1)^2
+				if (dx * dx + dz * dz < limit * limit) {
+					return true;
+				}
+			}
+			return false;
+		}
+	}
+
+	private final SpatialCoordIndex nameIndex = new SpatialCoordIndex();
+	private final SpatialCoordIndex groupIndex = new SpatialCoordIndex();
+
+	private volatile boolean structurePlottedAtSpawn; // Used by ObjectSpawner to make sure the structureatspawn is plotted first.
+
+	public boolean isSpawnPlotReady() {
+		return this.structurePlottedAtSpawn;
+	}
+
+	/** Triggers the one-time spawn BO4 plot without requiring callers to hold region locks. */
+	public void ensureSpawnPlotOutsideRegionLock(CustomStructureCache structureCache, LocalWorld world) {
+		if (this.structurePlottedAtSpawn || world == null) {
+			return;
+		}
+		ChunkCoordinate spawnChunk = world.getSpawnChunk();
+		if (spawnChunk == null) {
+			return;
+		}
+		prewarmSpawnChunkBo4s(world, spawnChunk);
+		synchronized (this.spawnPlotMonitor) {
+			if (!this.structurePlottedAtSpawn) {
+				synchronized (this.plotWriteMonitor) {
+					if (!this.structurePlottedAtSpawn) {
+						this.structurePlottedAtSpawn = true;
+						Random spawnRand = com.pg85.otg.util.helpers.RandomHelper.getRandomForCoords(
+								spawnChunk.getChunkX() * 16 + 8, spawnChunk.getChunkZ() * 16 + 7, world.getSeed());
+						plotStructuresInternal(structureCache, null, null, world, spawnRand, spawnChunk, true);
+					}
+				}
+			}
+		}
+	}
+
+	private static void prewarmSpawnChunkBo4s(LocalWorld world, ChunkCoordinate spawnChunk) {
+		try {
+			LocalBiome biome = world.getBiome(spawnChunk.getBlockX() + 8, spawnChunk.getBlockZ() + 7);
+			if (biome == null || biome.getBiomeConfig() == null) return;
+			java.util.List<CustomStructureGen> gens = biome.getBiomeConfig().getCustomStructures();
+			if (gens == null || gens.isEmpty()) return;
+			for (CustomStructureGen gen : gens) {
+				if (gen == null) continue;
+				for (StructuredCustomObject obj : gen.getObjects(world.getName())) {
+					if (obj instanceof BO4) {
+						prewarmBo4Candidate(world, (BO4) obj);
+					}
+				}
+			}
+		} catch (Throwable ignored) {
+		}
+	}
 	
-	// Non-persistent caches (optimisations)
-	private final LRUCache<ChunkCoordinate, ArrayList<String>> structureNamesPerChunk;
-	private final LRUCache<ChunkCoordinate, Object> plottedChunksFastCache; // TODO: Technically we don't need a map, we need a FIFO list with unique entries.
+	// Non-persistent caches (optimisations) - concurrent maps safe for parallel spawns
+	private final Map<ChunkCoordinate, ArrayList<String>> structureNamesPerChunk;
+	private final Map<ChunkCoordinate, Object> plottedChunksFastCache;
+	// Shared immutable-after-build map of biome name -> BO4 structure names (avoids rebuilding per chunk).
+	private final ConcurrentHashMap<String, ArrayList<String>> biomeStructureNamesCache = new ConcurrentHashMap<>();
+
+	private ArrayList<String> getOrBuildBiomeStructureNames(LocalBiome localBiome) {
+		String bName = localBiome.getName();
+		ArrayList<String> cached = this.biomeStructureNamesCache.get(bName);
+		if (cached != null) {
+			return cached;
+		}
+		BiomeConfig cfg = localBiome.getBiomeConfig();
+		ArrayList<String> built = new ArrayList<String>();
+		if (cfg != null) {
+			for (CustomStructureGen res : cfg.getCustomStructures()) {
+				for (String bo4Name : res.objectNames) {
+					built.add(bo4Name);
+				}
+			}
+		}
+		ArrayList<String> prev = this.biomeStructureNamesCache.putIfAbsent(bName, built);
+		return prev != null ? prev : built;
+	}
 	
 	public CustomStructurePlotter()
 	{
-		// Non-persistent caches
-		this.structureNamesPerChunk = new LRUCache<ChunkCoordinate, ArrayList<String>>(2048);
-        this.plottedChunksFastCache = new LRUCache<ChunkCoordinate, Object>(2048);
+		// Non-persistent caches (bounded, incremental eviction)
+		this.structureNamesPerChunk = new com.pg85.otg.util.BoundedConcurrentCache<>(boundedCacheMax() * 2);
+        this.plottedChunksFastCache = new com.pg85.otg.util.BoundedConcurrentCache<>(boundedCacheMax());
         
         // Persistent caches
-        this.spawnedStructuresByName = new HashMap<>();
-        this.spawnedStructuresByGroup = new HashMap<>();
-        this.bo4StructureCache = new HashMap<ChunkCoordinate, BO4CustomStructure[][]>();
-        this.plottedChunks = new HashMap<ChunkCoordinate, PlottedChunksRegion>(); 
+        this.spawnedStructuresByName = new ConcurrentHashMap<>();
+        this.spawnedStructuresByGroup = new ConcurrentHashMap<>();
+        this.bo4StructureCache = new ConcurrentHashMap<>();
+        this.plottedChunks = new ConcurrentHashMap<>(); 
 	}
 
 	// Structure cache
 	
 	private boolean structureCacheContainsKey(ChunkCoordinate chunkCoordinate)
 	{
-		ChunkCoordinate regionCoord = chunkCoordinate.toRegionCoord();				
-		BO4CustomStructure[][] chunkRegion = bo4StructureCache.get(regionCoord);
-		return chunkRegion != null && chunkRegion[chunkCoordinate.getRegionInternalX()][chunkCoordinate.getRegionInternalZ()] != null;
+		return this.flatStructures.containsKey(chunkCoordinate);
 	}
 	
 	private void addToStructureCache(ChunkCoordinate chunkCoordinate, BO4CustomStructure structure)
 	{
-		ChunkCoordinate regionCoord = chunkCoordinate.toRegionCoord();
-		
-		BO4CustomStructure[][] chunkRegion = this.bo4StructureCache.get(regionCoord);
-		if(chunkRegion == null)
+		if (structure != null)
 		{
-			chunkRegion = new BO4CustomStructure[CustomStructureCache.REGION_SIZE][CustomStructureCache.REGION_SIZE];
-			this.bo4StructureCache.put(regionCoord, chunkRegion);
+			this.flatStructures.put(chunkCoordinate, structure);
 		}
-		chunkRegion[chunkCoordinate.getRegionInternalX()][chunkCoordinate.getRegionInternalZ()] = structure;
 	}
 	
 	private void removeFromStructureCache(ChunkCoordinate chunkCoordinate)
 	{
-		ChunkCoordinate regionCoord = chunkCoordinate.toRegionCoord();
-		
-		BO4CustomStructure[][] chunkRegion = this.bo4StructureCache.get(regionCoord);
-		if(chunkRegion != null)
-		{
-			chunkRegion[chunkCoordinate.getRegionInternalX()][chunkCoordinate.getRegionInternalZ()] = null;
-		}
-		
-		// TODO: Remove region from bo4StructureCache if it's empty? Shouldn't matter too much, region shouldn't be saved if it's empty.
+		this.flatStructures.remove(chunkCoordinate);
 	}
 	
 	private BO4CustomStructure getFromStructureCache(ChunkCoordinate chunkCoordinate)
 	{
-		ChunkCoordinate regionCoord = chunkCoordinate.toRegionCoord();		
-		BO4CustomStructure[][] chunkRegion = this.bo4StructureCache.get(regionCoord);
-		if(chunkRegion != null)
-		{
-			return chunkRegion[chunkCoordinate.getRegionInternalX()][chunkCoordinate.getRegionInternalZ()];
-		}
-		return null;
+		return this.flatStructures.get(chunkCoordinate);
 	}
 
 	// Populated chunks cache
@@ -124,13 +316,8 @@ public class CustomStructurePlotter
 	
 	private void addToPlottedChunks(ChunkCoordinate chunkCoordinate)
 	{
-		ChunkCoordinate regionCoord = chunkCoordinate.toRegionCoord();				
-		PlottedChunksRegion chunkRegion = this.plottedChunks.get(regionCoord);
-		if(chunkRegion == null)
-		{
-			chunkRegion = new PlottedChunksRegion();
-			this.plottedChunks.put(regionCoord, chunkRegion);
-		}
+		ChunkCoordinate regionCoord = chunkCoordinate.toRegionCoord();
+		PlottedChunksRegion chunkRegion = this.plottedChunks.computeIfAbsent(regionCoord, k -> new PlottedChunksRegion());
 		chunkRegion.setChunk(chunkCoordinate.getRegionInternalX(), chunkCoordinate.getRegionInternalZ());
 	}	
 	
@@ -145,7 +332,7 @@ public class CustomStructurePlotter
     	;
     	if(bFound)
     	{
-    		this.plottedChunksFastCache.put(chunkCoordinate, null);
+    		this.plottedChunksFastCache.put(chunkCoordinate, PLOTTED_PRESENT);
     	}
     	return bFound;
 	}
@@ -164,28 +351,19 @@ public class CustomStructurePlotter
 		setChunkOccupied(chunkCoordinate);
 	}
 
-    // Only used by ObjectSpawner
+    // Only used by ObjectSpawner. Atomic remove-claim: only one worker may spawn a chunk.
 	public void spawnBO4Chunk(ChunkCoordinate chunkCoordinate, LocalWorld world, ChunkCoordinate chunkBeingPopulated)
 	{
-		BO4CustomStructure structureStart = getFromStructureCache(chunkCoordinate);
+		BO4CustomStructure structureStart = this.flatStructures.remove(chunkCoordinate);
 		if (structureStart != null && structureStart.start != null)
 		{
+			// Per-chunk spawn state is isolated (coordinate-seeded RNG, concurrent maps,
+			// per-chunk smoothing lines); no monitor needed per structure.
 			structureStart.spawnInChunk(chunkCoordinate, world, chunkBeingPopulated);
-		} else {
-			// TODO: When can structure.start be null? Should only be possible for bo3 structures?
-			if(structureStart != null && structureStart.start == null)
-			{
-				throw new RuntimeException("This shouldn't happen, please contact Team OTG about this crash.");
-			}
-			// Nothing plotted in this chunk
+		} else if (structureStart != null && structureStart.start == null)
+		{
+			throw new RuntimeException("This shouldn't happen, please contact Team OTG about this crash.");
 		}
-
-		// Safe to remove chunk from bo4StructureCache now, 
-		// it has been populated by ObjectSpawner (not just 
-		// plotted/spawned while populating a neighbouring chunk).
-		removeFromStructureCache(chunkCoordinate);
-		
-		// Let plotter know the chunk is taken (fast cache, optimisation)
 		setChunkOccupied(chunkCoordinate);
 	}
 
@@ -210,57 +388,425 @@ public class CustomStructurePlotter
 	
 	private void setChunkOccupied(ChunkCoordinate chunkCoord)
 	{
-		// Add empty list as an optimisation, so null means not handled, emtpy means done
-		this.structureNamesPerChunk.put(chunkCoord, new ArrayList<String>());
-		// Use separate cache for faster isChunkPopulated lookups, 
-		// no need to do containsKey + get == null, can just do containsKey
-		this.plottedChunksFastCache.put(chunkCoord, null);
+		// Add empty list as an optimisation, so null means not handled, empty means done.
+		// Use putIfAbsent so lock-free fast paths never clobber a plotted BO4 name list.
+		this.structureNamesPerChunk.putIfAbsent(chunkCoord, new ArrayList<String>());
+		// Use separate cache for faster isChunkPopulated lookups.
+		this.plottedChunksFastCache.put(chunkCoord, PLOTTED_PRESENT);
 	}
 	
-	private BO4CustomStructure plotStructures(CustomStructureCache structureCache, BO4 targetStructure, ArrayList<String> targetBiomes, LocalWorld world, Random rand, ChunkCoordinate chunkCoord, boolean spawningStructureAtSpawn)
-    {
-		// Make sure the BO4 at spawn is plotted before anything else
-		// This isn't thread-safe so there's a race condition, shouldn't 
-		// cause problems though due to the lock later on.
-		if(!this.structurePlottedAtSpawn) 
-		{
-			this.structurePlottedAtSpawn = true;
-			if(!chunkCoord.equals(world.getSpawnChunk()))
-			{
-				plotStructures(structureCache, targetStructure, targetBiomes, world, rand, world.getSpawnChunk(), true);
-			}
-		}
+    /**
+     * Canonical deterministic batch plotting: chunks are sorted by (cx, cz) and each
+     * coordinate gets its own coordinate-seeded RNG. Used by the single-writer planner.
+     */
+    public void plotRegionDeterministic(CustomStructureCache structureCache, LocalWorld world, Random unused,
+            java.util.Collection<ChunkCoordinate> chunks) {
+        java.util.ArrayList<ChunkCoordinate> sorted = new java.util.ArrayList<>(chunks);
+        sorted.sort((a, b) -> {
+            int c = Integer.compare(a.getChunkX(), b.getChunkX());
+            return c != 0 ? c : Integer.compare(a.getChunkZ(), b.getChunkZ());
+        });
+        synchronized (this.plotWriteMonitor) {
+            for (ChunkCoordinate coord : sorted) {
+                Random coordRand = com.pg85.otg.util.helpers.RandomHelper.getRandomForCoords(
+                        coord.getChunkX() * 16 + 8, coord.getChunkZ() * 16 + 7, world.getSeed());
+                plotStructuresInternal(structureCache, null, null, world, coordRand, coord, false);
+            }
+        }
+    }
 
-    	// This method can be called by /otg spawn and during chunkgeneration.
-    	// When called during chunkgeneration, the chunk must be filled or invalidated before returning, so never cancel.
-    	// When called by /otg spawn, skip this attempt to spawn and let chunk generation complete first.
-    	// This method should never be called recursively.
-    	// TODO: Make sure this never gets stuck, or abort and log a warning.
-    	// TODO: Can this thread be paused without issues, or for how long?
-    	while(true)
-    	{
-        	synchronized(this.processingLock)
-        	{
-        		if(!this.processing)
-        		{        		
-        			this.processing = true;
-        			break;
-        		}        		
-        		else if(targetStructure != null)
-    	    	{
-    	    		return null;
-    	    	}
-        	}  		
-			try {
-				Thread.sleep(20);
-			}
-    		catch (InterruptedException e)
-    		{
-				e.printStackTrace();
-				throw new RuntimeException("This shouldn't happen, please ask for help on the OTG Discord or file an issue on the OTG github.");
-			}
-    	}        	
-    	
+    /** Canonical planner entry: plot self and the three +X/+Z neighbours in sorted order. */
+    public void planChunkDeterministic(CustomStructureCache structureCache, LocalWorld world, ChunkCoordinate center) {
+        int cx = center.getChunkX();
+        int cz = center.getChunkZ();
+        // Lock-free fast path: all 4 coordinates already plotted after at-spawn init.
+        // Same idempotence as plotStructuresInternal's fast path, without array sort/monitor/RNG.
+        if (this.structurePlottedAtSpawn
+                && isBo4ChunkPlotted(world, center)
+                && isBo4ChunkPlotted(world, ChunkCoordinate.fromChunkCoords(cx + 1, cz))
+                && isBo4ChunkPlotted(world, ChunkCoordinate.fromChunkCoords(cx, cz + 1))
+                && isBo4ChunkPlotted(world, ChunkCoordinate.fromChunkCoords(cx + 1, cz + 1))) {
+            return;
+        }
+        // Fast path: evaluate each of the 4 coordinates outside any global lock so biomes
+        // without BO4s skip locking entirely and normal BO4s (radius <= 64) use plotStripes.
+        ChunkCoordinate[] coords = new ChunkCoordinate[] {
+                ChunkCoordinate.fromChunkCoords(cx + 1, cz),
+                ChunkCoordinate.fromChunkCoords(cx, cz + 1),
+                ChunkCoordinate.fromChunkCoords(cx + 1, cz + 1),
+                center
+        };
+        if (!this.structurePlottedAtSpawn) {
+            ensureSpawnPlot(structureCache, world, center);
+        }
+        for (ChunkCoordinate coord : coords) {
+            int mode = classifyBo4Coord(world, coord);
+            if (mode == 0) {
+                PLOT_FAST_SKIPS.incrementAndGet();
+                this.addToPlottedChunks(coord);
+                setChunkOccupied(coord);
+                continue;
+            }
+            Random coordRand = com.pg85.otg.util.helpers.RandomHelper.getRandomForCoords(
+                    coord.getChunkX() * 16 + 8, coord.getChunkZ() * 16 + 7, world.getSeed());
+            if (mode == 2) {
+                PLOT_GLOBAL_CALLS.incrementAndGet();
+                long tw = System.nanoTime();
+                synchronized (this.plotWriteMonitor) {
+                    long th = System.nanoTime();
+                    recordPlotWait(th - tw, coord, "global");
+                    try {
+                        plotStructuresInternal(structureCache, null, null, world, coordRand, coord, false);
+                    } finally {
+                        recordPlotHold(System.nanoTime() - th, coord, "global");
+                    }
+                }
+            } else {
+                PLOT_STRIPE_CALLS.incrementAndGet();
+                int cellRadius = mode >= 10 ? (mode - 10) : (mode == 4 ? 4 : (mode == 3 ? 2 : 1));
+                int[] stripes = sortedMacroStripes(coord.getChunkX(), coord.getChunkZ(), cellRadius);
+                long tw = System.nanoTime();
+                for (int i = 0; i < stripes.length; i++) {
+                    java.util.concurrent.locks.ReentrantLock l = this.plotStripes[stripes[i]];
+                    if (!l.tryLock()) {
+                        l.lock();
+                    }
+                }
+                long th = System.nanoTime();
+                recordPlotWait(th - tw, coord, "stripe");
+                String[] plotDiag = new String[1];
+                try {
+                    plotStructuresInternal(structureCache, null, null, world, coordRand, coord, false, plotDiag);
+                } finally {
+                    recordPlotHold(System.nanoTime() - th, coord, "stripe", plotDiag[0]);
+                    for (int i = stripes.length - 1; i >= 0; i--) {
+                        this.plotStripes[stripes[i]].unlock();
+                    }
+                }
+            }
+        }
+    }
+
+    private void ensureSpawnPlot(CustomStructureCache structureCache, LocalWorld world, ChunkCoordinate chunkCoord) {
+        synchronized (this.spawnPlotMonitor) {
+            if (!this.structurePlottedAtSpawn) {
+                synchronized (this.plotWriteMonitor) {
+                    if (!this.structurePlottedAtSpawn) {
+                        this.structurePlottedAtSpawn = true;
+                        ChunkCoordinate spawnChunk = world.getSpawnChunk();
+                        if (!chunkCoord.equals(spawnChunk)) {
+                            Random spawnRand = com.pg85.otg.util.helpers.RandomHelper.getRandomForCoords(
+                                    spawnChunk.getChunkX() * 16 + 8, spawnChunk.getChunkZ() * 16 + 7, world.getSeed());
+                            plotStructuresInternal(structureCache, null, null, world, spawnRand, spawnChunk, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 0 = already plotted / no BO4 candidates, 1 = small BO4 (3x3 32x32 stripes, <=32), 2 = huge BO4 (global lock, >64), 3 = medium BO4 (5x5 32x32 stripes, 33..64). */
+    private int classifyBo4Coord(LocalWorld world, ChunkCoordinate chunkCoord) {
+        if (isBo4ChunkPlotted(world, chunkCoord)) {
+            return 0;
+        }
+        LocalBiome biome = world.getBiome(chunkCoord.getBlockX() + 8, chunkCoord.getBlockZ() + 7);
+        if (biome == null || biome.getBiomeConfig() == null) {
+            return 1;
+        }
+        java.util.List<CustomStructureGen> gens = biome.getBiomeConfig().getCustomStructures();
+        if (gens == null || gens.isEmpty()) {
+            return 0;
+        }
+        boolean hasAnyBo4 = false;
+        boolean needGlobal = false;
+        int maxCellRadius = 1;
+        for (CustomStructureGen gen : gens) {
+            if (gen == null) continue;
+            int idx = 0;
+            for (StructuredCustomObject obj : gen.getObjects(world.getName())) {
+                if (obj instanceof BO4) {
+                    BO4 bo4 = (BO4) obj;
+                    double chance = idx < gen.objectChances.size() ? gen.objectChances.get(idx) : 0.0;
+                    idx++;
+                    if (!bo4.isInvalidConfig && (int) Math.round(chance) > 0) {
+                        hasAnyBo4 = true;
+                        prewarmBo4Candidate(world, bo4);
+                        int maxR = bo4.getConfig().frequency;
+                        if (bo4.getConfig().bo4Groups != null) {
+                            for (Integer gRad : bo4.getConfig().bo4Groups.values()) {
+                                if (gRad != null && gRad.intValue() > maxR) {
+                                    maxR = gRad.intValue();
+                                }
+                            }
+                        }
+                        if (maxR > PLOT_MACRO_RADIUS) {
+                            needGlobal = true;
+                        } else {
+                            int r = Math.min(4, Math.max(1, (maxR + 15) >> 4));
+                            if (r > maxCellRadius) {
+                                maxCellRadius = r;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!hasAnyBo4) {
+            return 0;
+        }
+        return needGlobal ? 2 : (10 + maxCellRadius);
+    }
+
+    private static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Void>> PREWARM_FUTURES =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static void prewarmBo4Candidate(LocalWorld world, BO4 bo4) {
+        if (world == null || bo4 == null || bo4.isInvalidConfig) {
+            return;
+        }
+        String name = bo4.getName();
+        if (name == null) {
+            return;
+        }
+        java.util.concurrent.CompletableFuture<Void> existing = PREWARM_FUTURES.get(name);
+        if (existing != null) {
+            if (!existing.isDone()) {
+                try {
+                    existing.get(15L, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (Throwable ignored) {
+                }
+            }
+            return;
+        }
+        java.util.concurrent.CompletableFuture<Void> mine = new java.util.concurrent.CompletableFuture<>();
+        java.util.concurrent.CompletableFuture<Void> raced = PREWARM_FUTURES.putIfAbsent(name, mine);
+        if (raced != null) {
+            if (!raced.isDone()) {
+                try {
+                    raced.get(15L, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (Throwable ignored) {
+                }
+            }
+            return;
+        }
+        try {
+            // Compute and cache BO4 minimumSize (recursive branch walk + cold disk I/O)
+            // OUTSIDE macro-region stripe locks so nearby chunks never stall up to 12s.
+            if (bo4.getConfig().minimumSizeTop == -1
+                    || bo4.getConfig().minimumSizeBottom == -1
+                    || bo4.getConfig().minimumSizeLeft == -1
+                    || bo4.getConfig().minimumSizeRight == -1) {
+                try {
+                    BO4CustomStructureCoordinate coord = new BO4CustomStructureCoordinate(
+                            world, bo4, null, Rotation.NORTH, 0, (short) 0, 0, 0, false, false, null);
+                    new BO4CustomStructure(world, coord).getMinimumSize(world);
+                } catch (InvalidConfigException e) {
+                    bo4.isInvalidConfig = true;
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
+            com.pg85.otg.customobjects.structures.Branch[] branches = bo4.getBranches();
+            if (branches == null || branches.length == 0) {
+                return;
+            }
+            java.util.HashSet<String> visited = new java.util.HashSet<>();
+            visited.add(name);
+            int[] budget = new int[] { 2048 };
+            for (com.pg85.otg.customobjects.structures.Branch b : branches) {
+                if (budget[0] <= 0) {
+                    break;
+                }
+                if (b instanceof com.pg85.otg.customobjects.bo4.bo4function.BO4BranchFunction) {
+                    ((com.pg85.otg.customobjects.bo4.bo4function.BO4BranchFunction) b).prewarmBranches(world, 16, visited, budget);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            mine.complete(null);
+        }
+    }
+
+    private static void recordPlotWait(long waitNs, ChunkCoordinate coord, String kind) {
+        if (waitNs > 100_000L) {
+            PLOT_WAIT_NANOS.addAndGet(waitNs);
+            PLOT_MAX_WAIT_NANOS.accumulateAndGet(waitNs, Math::max);
+            if (waitNs >= 100_000_000L) {
+                OTG.log(LogMarker.WARN, String.format(java.util.Locale.ROOT,
+                        "[OTG-Flow SlowPlotWait] kind=%s wait=%.1fms chunk=%d,%d thread=%s",
+                        kind, waitNs / 1_000_000.0, coord.getChunkX(), coord.getChunkZ(), Thread.currentThread().getName()));
+            }
+        }
+    }
+
+    private static void recordPlotHold(long holdNs, ChunkCoordinate coord, String kind) {
+        recordPlotHold(holdNs, coord, kind, null);
+    }
+
+    private static void recordPlotHold(long holdNs, ChunkCoordinate coord, String kind, String detail) {
+        PLOT_HOLD_NANOS.addAndGet(holdNs);
+        PLOT_MAX_HOLD_NANOS.accumulateAndGet(holdNs, Math::max);
+        if (holdNs >= 250_000_000L) {
+            OTG.log(LogMarker.WARN, String.format(java.util.Locale.ROOT,
+                    "[OTG-Flow SlowPlotHold] kind=%s hold=%.1fms chunk=%d,%d thread=%s%s",
+                    kind, holdNs / 1_000_000.0, coord.getChunkX(), coord.getChunkZ(),
+                    Thread.currentThread().getName(), detail != null ? " " + detail : ""));
+        } else if (holdNs >= PLOT_SLOW_LOG_NANOS) {
+            OTG.log(LogMarker.INFO, String.format(java.util.Locale.ROOT,
+                    "[OTG-Flow SlowPlotHold] kind=%s hold=%.1fms chunk=%d,%d thread=%s%s",
+                    kind, holdNs / 1_000_000.0, coord.getChunkX(), coord.getChunkZ(),
+                    Thread.currentThread().getName(), detail != null ? " " + detail : ""));
+        }
+    }
+
+    public BO4CustomStructure plotStructures(CustomStructureCache structureCache, BO4 targetStructure, ArrayList<String> targetBiomes, LocalWorld world, Random rand, ChunkCoordinate chunkCoord, boolean spawningStructureAtSpawn)
+    {
+        // Fast path 1: already-plotted chunk after at-spawn plot has been handled. Preserve
+        // stock postconditions (plotted/occupied caches) before returning.
+        if (!spawningStructureAtSpawn && this.structurePlottedAtSpawn && isBo4ChunkPlotted(world, chunkCoord)) {
+            this.addToPlottedChunks(chunkCoord);
+            setChunkOccupied(chunkCoord);
+            return null;
+        }
+        // Fast path 2: pure read-only biome/config check OUTSIDE any plotting lock.
+        // Any biome without valid BO4 candidates skips all locks completely, while biomes
+        // with normal BO4s (radius <= 64 chunks) plot in parallel under sorted macro-region
+        // stripes instead of the global plotWriteMonitor.
+        boolean useGlobalMonitor = spawningStructureAtSpawn || targetStructure != null;
+        int macroCellRadius = 1;
+        if (!useGlobalMonitor) {
+            if (!this.structurePlottedAtSpawn) {
+                ChunkCoordinate spawnChunk = world.getSpawnChunk();
+                if (spawnChunk != null) {
+                    prewarmSpawnChunkBo4s(world, spawnChunk);
+                }
+                synchronized (this.spawnPlotMonitor) {
+                    if (!this.structurePlottedAtSpawn) {
+                        synchronized (this.plotWriteMonitor) {
+                            if (!this.structurePlottedAtSpawn) {
+                                this.structurePlottedAtSpawn = true;
+                                if (spawnChunk != null && !chunkCoord.equals(spawnChunk)) {
+                                    Random spawnRand = com.pg85.otg.util.helpers.RandomHelper.getRandomForCoords(
+                                            spawnChunk.getChunkX() * 16 + 8, spawnChunk.getChunkZ() * 16 + 7, world.getSeed());
+                                    plotStructuresInternal(structureCache, null, null, world, spawnRand, spawnChunk, true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (isBo4ChunkPlotted(world, chunkCoord)) {
+                this.addToPlottedChunks(chunkCoord);
+                setChunkOccupied(chunkCoord);
+                return null;
+            }
+            LocalBiome biome = world.getBiome(chunkCoord.getBlockX() + 8, chunkCoord.getBlockZ() + 7);
+            if (biome != null && biome.getBiomeConfig() != null) {
+                java.util.List<CustomStructureGen> gens = biome.getBiomeConfig().getCustomStructures();
+                if (gens == null || gens.isEmpty()) {
+                    this.addToPlottedChunks(chunkCoord);
+                    setChunkOccupied(chunkCoord);
+                    return null;
+                }
+                boolean hasAnyBo4 = false;
+                for (CustomStructureGen gen : gens) {
+                    if (gen == null) continue;
+                    int idx = 0;
+                    for (StructuredCustomObject obj : gen.getObjects(world.getName())) {
+                        if (obj instanceof BO4) {
+                            BO4 bo4 = (BO4) obj;
+                            double chance = idx < gen.objectChances.size() ? gen.objectChances.get(idx) : 0.0;
+                            idx++;
+                            if (!bo4.isInvalidConfig && (int) Math.round(chance) > 0) {
+                                hasAnyBo4 = true;
+                                prewarmBo4Candidate(world, bo4);
+                                int maxR = bo4.getConfig().frequency;
+                                if (bo4.getConfig().bo4Groups != null) {
+                                    for (Integer gRad : bo4.getConfig().bo4Groups.values()) {
+                                        if (gRad != null && gRad.intValue() > maxR) {
+                                            maxR = gRad.intValue();
+                                        }
+                                    }
+                                }
+                                if (maxR > PLOT_MACRO_RADIUS) {
+                                    useGlobalMonitor = true;
+                                } else {
+                                    int r = Math.min(4, Math.max(1, (maxR + 15) >> 4));
+                                    if (r > macroCellRadius) macroCellRadius = r;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!hasAnyBo4) {
+                    PLOT_FAST_SKIPS.incrementAndGet();
+                    this.addToPlottedChunks(chunkCoord);
+                    setChunkOccupied(chunkCoord);
+                    return null;
+                }
+            }
+        }
+        if (useGlobalMonitor) {
+            PLOT_GLOBAL_CALLS.incrementAndGet();
+            long tw = System.nanoTime();
+            synchronized (this.plotWriteMonitor) {
+                long th = System.nanoTime();
+                recordPlotWait(th - tw, chunkCoord, "global");
+                try {
+                    return plotStructuresInternal(structureCache, targetStructure, targetBiomes, world, rand, chunkCoord, spawningStructureAtSpawn);
+                } finally {
+                    recordPlotHold(System.nanoTime() - th, chunkCoord, "global");
+                }
+            }
+        }
+        PLOT_STRIPE_CALLS.incrementAndGet();
+        int[] stripes = sortedMacroStripes(chunkCoord.getChunkX(), chunkCoord.getChunkZ(), macroCellRadius);
+        long tw = System.nanoTime();
+        for (int i = 0; i < stripes.length; i++) {
+            java.util.concurrent.locks.ReentrantLock l = this.plotStripes[stripes[i]];
+            if (!l.tryLock()) {
+                l.lock();
+            }
+        }
+        long th = System.nanoTime();
+        recordPlotWait(th - tw, chunkCoord, "stripe");
+        String[] plotDiag = new String[1];
+        try {
+            return plotStructuresInternal(structureCache, targetStructure, targetBiomes, world, rand, chunkCoord, spawningStructureAtSpawn, plotDiag);
+        } finally {
+            recordPlotHold(System.nanoTime() - th, chunkCoord, "stripe", plotDiag[0]);
+            for (int i = stripes.length - 1; i >= 0; i--) {
+                this.plotStripes[stripes[i]].unlock();
+            }
+        }
+    }
+
+    private BO4CustomStructure plotStructuresInternal(CustomStructureCache structureCache, BO4 targetStructure, ArrayList<String> targetBiomes, LocalWorld world, Random rand, ChunkCoordinate chunkCoord, boolean spawningStructureAtSpawn)
+    {
+        return plotStructuresInternal(structureCache, targetStructure, targetBiomes, world, rand, chunkCoord, spawningStructureAtSpawn, null);
+    }
+
+    private BO4CustomStructure plotStructuresInternal(CustomStructureCache structureCache, BO4 targetStructure, ArrayList<String> targetBiomes, LocalWorld world, Random rand, ChunkCoordinate chunkCoord, boolean spawningStructureAtSpawn, String[] plotDiag)
+    {
+        // Make sure the BO4 at spawn is plotted before anything else.
+        if (!this.structurePlottedAtSpawn)
+        {
+            this.structurePlottedAtSpawn = true;
+            ChunkCoordinate spawnChunk = world.getSpawnChunk();
+            if (!chunkCoord.equals(spawnChunk))
+            {
+                Random spawnRand = com.pg85.otg.util.helpers.RandomHelper.getRandomForCoords(
+                                spawnChunk.getChunkX() * 16 + 8, spawnChunk.getChunkZ() * 16 + 7, world.getSeed());
+                plotStructuresInternal(structureCache, targetStructure, targetBiomes, world, spawnRand, spawnChunk, true);
+            }
+        }
+        // Fast path: already-plotted chunk (no state mutation needed unless first record).
+        if (!spawningStructureAtSpawn && isBo4ChunkPlotted(world, chunkCoord)) {
+            this.addToPlottedChunks(chunkCoord);
+            setChunkOccupied(chunkCoord);
+            return null;
+        }
         if (!isBo4ChunkPlotted(world, chunkCoord))
         {
             LocalBiome biome = world.getBiome(chunkCoord.getBlockX() + 8, chunkCoord.getBlockZ() + 7);
@@ -318,20 +864,26 @@ public class CustomStructurePlotter
 	            	{
 		            	for(Map.Entry<StructuredCustomObject, Double> bo4AndRarity : structuredCustomObjects.entrySet())
 		            	{
-		            		if(!((BO4)bo4AndRarity.getKey()).isInvalidConfig && ((BO4)bo4AndRarity.getKey()).getConfig().isSpawnPoint)
+		            		BO4 bo4 = (BO4)bo4AndRarity.getKey();
+		            		if(!bo4.isInvalidConfig && bo4.getConfig().isSpawnPoint)
 		            		{
-			            		structuresToSpawn1.add(bo4AndRarity.getKey().getName());
-			                	structureCoord = new BO4CustomStructureCoordinate(world, bo4AndRarity.getKey(), null, Rotation.NORTH, chunkCoord.getBlockX(), (short)0, chunkCoord.getBlockZ(), 0, false, false, null);
-			                	structureStart2 = new BO4CustomStructure(world, structureCoord);
-			                	// Get minimum size (size if spawned with branchDepth 0)
+			            		structuresToSpawn1.add(bo4.getName());
 			                	try {
-			                		Object[] topLeftAndLowerRightChunkCoordinates = structureStart2.getMinimumSize(world);
+			                		BO4Config cfg = bo4.getConfig();
+			                		Object[] topLeftAndLowerRightChunkCoordinates;
+			                		if (cfg.minimumSizeTop != -1 && cfg.minimumSizeBottom != -1 && cfg.minimumSizeLeft != -1 && cfg.minimumSizeRight != -1) {
+			                			topLeftAndLowerRightChunkCoordinates = new Object[] { cfg.minimumSizeTop, cfg.minimumSizeRight, cfg.minimumSizeBottom, cfg.minimumSizeLeft };
+			                		} else {
+			                			structureCoord = new BO4CustomStructureCoordinate(world, bo4, null, Rotation.NORTH, chunkCoord.getBlockX(), (short)0, chunkCoord.getBlockZ(), 0, false, false, null);
+			                			structureStart2 = new BO4CustomStructure(world, structureCoord);
+			                			topLeftAndLowerRightChunkCoordinates = structureStart2.getMinimumSize(world);
+			                		}
 				                	double BO3size = Math.abs((Integer)topLeftAndLowerRightChunkCoordinates[0] - -(Integer)topLeftAndLowerRightChunkCoordinates[2]) * Math.abs((Integer)topLeftAndLowerRightChunkCoordinates[1] - -(Integer)topLeftAndLowerRightChunkCoordinates[3]);
-			                		bo4sBySize.add(new Object[]{ bo4AndRarity.getKey(), topLeftAndLowerRightChunkCoordinates, BO3size, bo4AndRarity.getValue() });
+			                		bo4sBySize.add(new Object[]{ bo4, topLeftAndLowerRightChunkCoordinates, BO3size, bo4AndRarity.getValue() });
 								}
 			                	catch (InvalidConfigException e)
 			                	{
-									((BO4)bo4AndRarity.getKey()).isInvalidConfig = true;
+									bo4.isInvalidConfig = true;
 								}
 		            		}
 		            	}
@@ -347,35 +899,42 @@ public class CustomStructurePlotter
 		            	// Get list of BO4's able to spawn in this chunk
 		            	for(Map.Entry<StructuredCustomObject, Double> bo4AndRarity : structuredCustomObjects.entrySet())
 		            	{
-		            		if(!((BO4)bo4AndRarity.getKey()).isInvalidConfig && (int)Math.round(bo4AndRarity.getValue()) > 0)
+		            		BO4 bo4 = (BO4)bo4AndRarity.getKey();
+		            		if(!bo4.isInvalidConfig && (int)Math.round(bo4AndRarity.getValue()) > 0)
 		            		{
 		            			// TODO: avoid calling IsBO4AllowedToSpawnAt so much, cache and reuse any nearest group members found
 
-		            			if(isBO4AllowedToSpawnAtByFrequency(chunkCoord, ((BO4)bo4AndRarity.getKey())))
+		            			if(isBO4AllowedToSpawnAtByFrequency(chunkCoord, bo4))
 		            			{
-				            		structuresToSpawn1.add(bo4AndRarity.getKey().getName());
-				                	structureCoord = new BO4CustomStructureCoordinate(world, bo4AndRarity.getKey(), null, Rotation.NORTH, chunkCoord.getBlockX(), (short)0, chunkCoord.getBlockZ(), 0, false, false, null);
-				                	structureStart2 = new BO4CustomStructure(world, structureCoord);
-				                	// Get minimum size (size if spawned with branchDepth 0)
+				            		structuresToSpawn1.add(bo4.getName());
+				                	// Get minimum size (size if spawned with branchDepth 0) without allocating a throwaway structure when cached.
 				                	try {
-				                		Object[] topLeftAndLowerRightChunkCoordinates = structureStart2.getMinimumSize(world);
+				                		BO4Config cfg = bo4.getConfig();
+				                		Object[] topLeftAndLowerRightChunkCoordinates;
+				                		if (cfg.minimumSizeTop != -1 && cfg.minimumSizeBottom != -1 && cfg.minimumSizeLeft != -1 && cfg.minimumSizeRight != -1) {
+				                			topLeftAndLowerRightChunkCoordinates = new Object[] { cfg.minimumSizeTop, cfg.minimumSizeRight, cfg.minimumSizeBottom, cfg.minimumSizeLeft };
+				                		} else {
+				                			structureCoord = new BO4CustomStructureCoordinate(world, bo4, null, Rotation.NORTH, chunkCoord.getBlockX(), (short)0, chunkCoord.getBlockZ(), 0, false, false, null);
+				                			structureStart2 = new BO4CustomStructure(world, structureCoord);
+				                			topLeftAndLowerRightChunkCoordinates = structureStart2.getMinimumSize(world);
+				                		}
 					                	double BO3size = Math.abs((Integer)topLeftAndLowerRightChunkCoordinates[0] - -(Integer)topLeftAndLowerRightChunkCoordinates[2]) * Math.abs((Integer)topLeftAndLowerRightChunkCoordinates[1] - -(Integer)topLeftAndLowerRightChunkCoordinates[3]);
 					            		int insertAtIndex = bo4sBySize.size();
 					            		int i = 0;
 					                	for(Object[] entry : bo4sBySize)
 					                	{
-					                		if(((BO4)bo4AndRarity.getKey()).getConfig().timesSpawned < ((BO4)entry[0]).getConfig().timesSpawned || (BO3size > (Double)entry[2] && ((BO4)bo4AndRarity.getKey()).getConfig().timesSpawned == ((BO4)entry[0]).getConfig().timesSpawned))
+					                		if(cfg.timesSpawned.get() < ((BO4)entry[0]).getConfig().timesSpawned.get() || (BO3size > (Double)entry[2] && cfg.timesSpawned.get() == ((BO4)entry[0]).getConfig().timesSpawned.get()))
 					                		{
 					                			insertAtIndex = i;
 					                			break;
 					                		}
 					                		i += 1;
 					                	}
-				                		bo4sBySize.add(insertAtIndex, new Object[]{ bo4AndRarity.getKey(), topLeftAndLowerRightChunkCoordinates, BO3size, bo4AndRarity.getValue() });
+				                		bo4sBySize.add(insertAtIndex, new Object[]{ bo4, topLeftAndLowerRightChunkCoordinates, BO3size, bo4AndRarity.getValue() });
 									}
 				                	catch (InvalidConfigException e)
 				                	{
-										((BO4)bo4AndRarity.getKey()).isInvalidConfig = true;
+										bo4.isInvalidConfig = true;
 									}
 		            			}
 		            		}
@@ -466,6 +1025,7 @@ public class CustomStructurePlotter
 				            		
 				            		if(!spawningStructureAtSpawn)
 				            		{
+						            	final boolean chunkHasDefaultStruct = world.chunkHasDefaultStructure(rand, chunkCoord);
 						            	while(!(leftEdgeFound && rightEdgeFound && topEdgeFound && bottomEdgeFound))
 						            	{
 						            		scanDistance += 1;
@@ -496,7 +1056,7 @@ public class CustomStructurePlotter
 			            							{
 					            						if(targetStructure != null)
 					            						{
-					            							if(!world.chunkHasDefaultStructure(rand, chunkCoord))
+					            							if(!chunkHasDefaultStruct)
 					            							{
 					            								if(targetBiomes.size() == 0)
 					            								{
@@ -514,24 +1074,13 @@ public class CustomStructurePlotter
 					            							biomeStructures = this.structureNamesPerChunk.get(ChunkCoordinate.fromChunkCoords((chunkCoord.getChunkX() + scanDistance), (chunkCoord.getChunkZ() + i)));								        	                
 								            				if(biomeStructures == null)
 								        	            	{
-							            						if(!world.chunkHasDefaultStructure(rand, chunkCoord))
+							            						if(!chunkHasDefaultStruct)
 							            						{
 									            					biome3 = world.getBiome((chunkCoord.getChunkX() + scanDistance) * 16 + 8, (chunkCoord.getChunkZ() + i) * 16 + 7);
 									            					// Get cached data if available
 									            					if(!biome3.getName().equals(biome.getName()))
 										            				{
-											        	                biomeConfig3 = biome3.getBiomeConfig();
-											        	                structuresToSpawn = new ArrayList<String>();
-
-											        	                // Get Bo3's for this biome
-											        	                for (CustomStructureGen res : biomeConfig3.getCustomStructures())
-											        	                {
-										        	                		for(String bo4Name : res.objectNames)
-										        	                		{
-										        	                			structuresToSpawn.add(bo4Name);
-										        	                		}
-											        	                }											        	                
-											        	                biomeStructures = structuresToSpawn;
+											        	                biomeStructures = getOrBuildBiomeStructureNames(biome3);
 										            				} else {
 										        	            		canSpawnHere = true;
 										        	            		biomeStructures = structuresToSpawn1;
@@ -593,7 +1142,7 @@ public class CustomStructurePlotter
 					            					{
 					            						if(targetStructure != null)
 					            						{
-					            							if(!world.chunkHasDefaultStructure(rand, chunkCoord))
+					            							if(!chunkHasDefaultStruct)
 					            							{
 					            								if(targetBiomes.size() == 0)
 					            								{
@@ -611,23 +1160,12 @@ public class CustomStructurePlotter
 								        	                biomeStructures = this.structureNamesPerChunk.get(ChunkCoordinate.fromChunkCoords((chunkCoord.getChunkX() - scanDistance), (chunkCoord.getChunkZ() + i)));
 							            					if(biomeStructures == null)
 								        	            	{
-								            					if(!world.chunkHasDefaultStructure(rand, chunkCoord))
+								            					if(!chunkHasDefaultStruct)
 								            					{
 									            					biome3 = world.getBiome((chunkCoord.getChunkX() - scanDistance) * 16 + 8, (chunkCoord.getChunkZ() + i) * 16 + 7);
 									            					if(!biome3.getName().equals(biome.getName()))
 										            				{
-											        	                biomeConfig3 = biome3.getBiomeConfig();
-											        	                structuresToSpawn = new ArrayList<String>();
-
-											        	                // Get Bo3's for this biome
-											        	                for (CustomStructureGen res : biomeConfig3.getCustomStructures())
-											        	                {
-										        	                		for(String bo4Name : res.objectNames)
-										        	                		{
-										        	                			structuresToSpawn.add(bo4Name);
-										        	                		}
-											        	                }											        	                
-											        	                biomeStructures = structuresToSpawn;
+											        	                biomeStructures = getOrBuildBiomeStructureNames(biome3);
 										            				} else {
 										        	            		canSpawnHere = true;
 										        	            		biomeStructures = structuresToSpawn1;
@@ -689,7 +1227,7 @@ public class CustomStructurePlotter
 					            					{
 					            						if(targetStructure != null)
 					            						{
-					            							if(!world.chunkHasDefaultStructure(rand, chunkCoord))
+					            							if(!chunkHasDefaultStruct)
 					            							{
 					            								if(targetBiomes.size() == 0)
 					            								{
@@ -707,24 +1245,12 @@ public class CustomStructurePlotter
 								        	                biomeStructures = this.structureNamesPerChunk.get(ChunkCoordinate.fromChunkCoords((chunkCoord.getChunkX() + i), (chunkCoord.getChunkZ() + scanDistance)));
 							            					if(biomeStructures == null)
 								        	            	{
-								            					if(!world.chunkHasDefaultStructure(rand, chunkCoord))
+								            					if(!chunkHasDefaultStruct)
 								            					{
 									            					biome3 = world.getBiome((chunkCoord.getChunkX() + i) * 16 + 8, (chunkCoord.getChunkZ() + scanDistance) * 16 + 7);
 									            					if(!biome3.getName().equals(biome.getName()))
 										            				{
-											        	                biomeConfig3 = biome3.getBiomeConfig();
-											        	                structuresToSpawn = new ArrayList<String>();
-
-											        	                // Get Bo3's for this biome
-											        	                for (CustomStructureGen res : biomeConfig3.getCustomStructures())
-											        	                {
-										        	                		for(String bo4Name : res.objectNames)
-										        	                		{
-										        	                			structuresToSpawn.add(bo4Name);
-										        	                		}
-											        	                }
-
-											        	                biomeStructures = structuresToSpawn;
+											        	                biomeStructures = getOrBuildBiomeStructureNames(biome3);
 										            				} else {
 										        	            		canSpawnHere = true;
 										        	            		biomeStructures = structuresToSpawn1;
@@ -786,7 +1312,7 @@ public class CustomStructurePlotter
 					            					{
 					            						if(targetStructure != null)
 					            						{
-					            							if(!world.chunkHasDefaultStructure(rand, chunkCoord))
+					            							if(!chunkHasDefaultStruct)
 					            							{
 					            								if(targetBiomes.size() == 0)
 					            								{
@@ -804,23 +1330,12 @@ public class CustomStructurePlotter
 								        	                biomeStructures = this.structureNamesPerChunk.get(ChunkCoordinate.fromChunkCoords((chunkCoord.getChunkX() + i), (chunkCoord.getChunkZ() - scanDistance)));
 							            					if(biomeStructures == null)
 								        	            	{
-								            					if(!world.chunkHasDefaultStructure(rand, chunkCoord))
+								            					if(!chunkHasDefaultStruct)
 								            					{
 									            					biome3 = world.getBiome((chunkCoord.getChunkX() + i) * 16 + 8, (chunkCoord.getChunkZ() - scanDistance) * 16 + 7);
 									            					if(!biome3.getName().equals(biome.getName()))
 										            				{
-											        	                biomeConfig3 = biome3.getBiomeConfig();
-											        	                structuresToSpawn = new ArrayList<String>();
-
-											        	                // Get Bo4's for this biome
-											        	                for (CustomStructureGen res : biomeConfig3.getCustomStructures())
-											        	                {
-										        	                		for(String bo4Name : res.objectNames)
-										        	                		{
-										        	                			structuresToSpawn.add(bo4Name);
-										        	                		}
-											        	                }												        	                
-											        	                biomeStructures = structuresToSpawn;
+											        	                biomeStructures = getOrBuildBiomeStructureNames(biome3);
 										            				} else {
 										        	            		canSpawnHere = true;
 										        	            		biomeStructures = structuresToSpawn1;
@@ -952,14 +1467,21 @@ public class CustomStructurePlotter
 					                							                	
 				                		if(isBO4AllowedToSpawnAtByFrequency(spawnChunk, (BO4)currentStructureSpawning[0]))
 				                		{
+						                	long tBranchStart = plotDiag != null ? System.nanoTime() : 0L;
 						                	structureCoord = new BO4CustomStructureCoordinate(world, ((BO4)currentStructureSpawning[0]), null, rotation, spawnCoordX * 16, (short)0, spawnCoordZ * 16, 0, false, false, null);
 						                	structureStart2 = new BO4CustomStructure(world, structureCoord, spawningStructureAtSpawn, targetBiomes, chunkCoord);
+						                	if (plotDiag != null) {
+						                		long branchMs = (System.nanoTime() - tBranchStart) / 1_000_000L;
+						                		if (branchMs >= 100L) {
+						                			plotDiag[0] = "bo4=" + ((BO4)currentStructureSpawning[0]).getName() + " branchMs=" + branchMs;
+						                		}
+						                	}
 
 				            	        	if(structureStart2.IsSpawned)
 						                	{
 				            	        		structureCache.addBo4ToStructureCache(spawnChunk, structureStart2);
 
-						                		((BO4)structureCoord.getObject()).getConfig().timesSpawned += 1;
+						                		((BO4)structureCoord.getObject()).getConfig().timesSpawned.incrementAndGet();
 						                		if(OTG.getPluginConfig().spawnLog)
 						                		{
 						                			OTG.log(LogMarker.INFO, "Plotted structure " + structureCoord.getObject().getName() + " at chunk " + spawnCoordX + " " + spawnCoordZ + " ("+ (spawnCoordX * 16) + " 100 " + (spawnCoordZ * 16) + ")");// + " biome " + biome3.getName());
@@ -970,13 +1492,11 @@ public class CustomStructurePlotter
 						                			String bO3Name = ((BO4)currentStructureSpawning[0]).getName();
 						                			ChunkCoordinate bo4SpawnCoord = ChunkCoordinate.fromChunkCoords(spawnCoordX, spawnCoordZ);
 
-						                			List<ChunkCoordinate> chunkCoords = this.spawnedStructuresByName.get(bO3Name);
-					                				if(chunkCoords == null)
-							                		{
-							                			chunkCoords = new ArrayList<ChunkCoordinate>();
-							                			this.spawnedStructuresByName.put(bO3Name, chunkCoords);
-							                		}
-					                				chunkCoords.add(bo4SpawnCoord);
+						                			List<ChunkCoordinate> chunkCoords = this.spawnedStructuresByName.computeIfAbsent(bO3Name, k -> java.util.Collections.synchronizedList(new ArrayList<ChunkCoordinate>()));
+						                			chunkCoords.add(bo4SpawnCoord);
+						                			if (((BO4)currentStructureSpawning[0]).getConfig().frequency > 0) {
+						                				this.nameIndex.add(bO3Name, bo4SpawnCoord, ((BO4)currentStructureSpawning[0]).getConfig().frequency);
+						                			}
 
 						                			if(((BO4)currentStructureSpawning[0]).getConfig().bo4Groups.size() > 0)
 						                			{
@@ -990,24 +1510,9 @@ public class CustomStructurePlotter
 					                						int bo4GroupFrequency = entry.getValue().intValue();
 					                						if(bo4GroupFrequency > 0)
 					                						{
-					                							Map<ChunkCoordinate, Integer> spawnedStructures = this.spawnedStructuresByGroup.get(bo4GroupName);
-					                							if(spawnedStructures == null)
-					                							{
-					                								spawnedStructures = new HashMap<ChunkCoordinate, Integer>();
-					                								spawnedStructures.put(bo4CenterSpawnCoord, entry.getValue());
-					                								this.spawnedStructuresByGroup.put(bo4GroupName, spawnedStructures);
-					                							} else {
-						                							Integer frequency = spawnedStructures.get(bo4CenterSpawnCoord);
-						                							if(frequency != null)
-						                							{
-						                								if(frequency.intValue() < bo4GroupFrequency)
-						                								{
-						                									spawnedStructures.put(bo4CenterSpawnCoord, entry.getValue().intValue());
-						                								}
-						                							} else {
-						                								spawnedStructures.put(bo4CenterSpawnCoord, entry.getValue().intValue());
-						                							}
-					                							}
+					                							Map<ChunkCoordinate, Integer> spawnedStructures = this.spawnedStructuresByGroup.computeIfAbsent(bo4GroupName, k -> new ConcurrentHashMap<ChunkCoordinate, Integer>());
+					                							spawnedStructures.merge(bo4CenterSpawnCoord, entry.getValue(), Math::max);
+					                							this.groupIndex.add(bo4GroupName, bo4CenterSpawnCoord, bo4GroupFrequency);
 					                						}
 						                				}
 						                			}
@@ -1020,7 +1525,7 @@ public class CustomStructurePlotter
 						                		// so it's okay if the structure didn't get plotted on this chunk.
 						                		if(structureCacheContainsKey(chunkCoord) || targetStructure != null)
 						                		{
-						                			this.processing = false;
+						                			
 						                			return structureStart2;
 						                		}
 					                			break;
@@ -1043,66 +1548,28 @@ public class CustomStructurePlotter
         // Let plotter know the chunk is taken (fast cache, optimisation)
         setChunkOccupied(chunkCoord);
         
-        this.processing = false;
-		
     	return null;
     }
 
     private boolean isBO4AllowedToSpawnAtByFrequency(ChunkCoordinate chunkCoord, BO4 BO3ToSpawn)
     {
-        // Check if no other structure of the same type (filename) is within the minimum radius (BO3 frequency)
-		int radius = BO3ToSpawn.getConfig().frequency;
-		String bO3Name = BO3ToSpawn.getName();
-		if(radius > 0)
-		{
-			float distanceBetweenStructures = 0;
-			
-			List<ChunkCoordinate> chunkCoords = spawnedStructuresByName.get(bO3Name);
-			if(chunkCoords != null)
-			{
-            	// Check BO3 frequency
-       			for(ChunkCoordinate cachedChunk : chunkCoords)
-    			{
-                    // Find distance between two points
-                    distanceBetweenStructures = (int)Math.floor(Math.sqrt(Math.pow(chunkCoord.getChunkX() - cachedChunk.getChunkX(), 2) + Math.pow(chunkCoord.getChunkZ() - cachedChunk.getChunkZ(), 2)));
-                    if (distanceBetweenStructures <= radius)
-                    {
-                    	// Other BO3 of the same type is too nearby, cannot spawn here!
-                        return false;
-                    }
-    			}				
-			}
-		}
-		
-		// Check if no other structures that are a member of the same group as this BO3 are within the minimum radius (BO3Group frequency)
-		if(BO3ToSpawn.getConfig().bo4Groups.size() > 0)
-		{
-        	float distanceBetweenStructures = 0;
-        	int cachedChunkRadius = 0;
-        	ChunkCoordinate cachedChunk = null;
-        	for(Entry<String, Integer> entry : BO3ToSpawn.getConfig().bo4Groups.entrySet())
-        	{
-        		Map<ChunkCoordinate, Integer> spawnedStructure = spawnedStructuresByGroup.get(entry.getKey());
-        		if(spawnedStructure != null)
-        		{
-        			for(Entry<ChunkCoordinate, Integer> cachedChunkEntry : spawnedStructure.entrySet())
-        			{
-        				cachedChunk = cachedChunkEntry.getKey();
-        				cachedChunkRadius = cachedChunkEntry.getValue().intValue();
-        				radius = entry.getValue().intValue() >= cachedChunkRadius ? entry.getValue().intValue() : cachedChunkRadius;
-                        // Find distance between two points
-        				distanceBetweenStructures = (int)Math.floor(Math.sqrt(Math.pow(chunkCoord.getChunkX() - cachedChunk.getChunkX(), 2) + Math.pow(chunkCoord.getChunkZ() - cachedChunk.getChunkZ(), 2)));
-                        if (distanceBetweenStructures <= radius)
-                        {
-                        	// Other BO3 using a shared BO3Group is too nearby, cannot spawn here!
-                        	return false;
-                        }
-        			}
-        		}
-        	}
-		}
-
-		return true;
+        int cx = chunkCoord.getChunkX();
+        int cz = chunkCoord.getChunkZ();
+        // O(1) spatial hash check for same-name BO4 frequency.
+        int radius = BO3ToSpawn.getConfig().frequency;
+        if (radius > 0 && this.nameIndex.hasWithin(BO3ToSpawn.getName(), cx, cz, radius, false)) {
+            return false;
+        }
+        // O(1) spatial hash check for shared BO3Group frequency.
+        if (BO3ToSpawn.getConfig().bo4Groups.size() > 0) {
+            for (Entry<String, Integer> entry : BO3ToSpawn.getConfig().bo4Groups.entrySet()) {
+                int gRadius = entry.getValue().intValue();
+                if (this.groupIndex.hasWithin(entry.getKey(), cx, cz, gRadius, true)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
     
     // Persistence
@@ -1124,7 +1591,27 @@ public class CustomStructurePlotter
 	
 	public void loadSpawnedStructures(LocalWorld world)
 	{		
-		CustomStructureFileManager.loadChunksMapFile(world, this.spawnedStructuresByName, this.spawnedStructuresByGroup);		
+		CustomStructureFileManager.loadChunksMapFile(world, this.spawnedStructuresByName, this.spawnedStructuresByGroup);
+		this.nameIndex.clear();
+		this.groupIndex.clear();
+		for (Entry<String, List<ChunkCoordinate>> e : this.spawnedStructuresByName.entrySet()) {
+			String name = e.getKey();
+			List<ChunkCoordinate> coords = e.getValue();
+			if (name == null || coords == null) continue;
+			for (ChunkCoordinate c : coords) {
+				if (c != null) this.nameIndex.add(name, c, 0);
+			}
+		}
+		for (Entry<String, Map<ChunkCoordinate, Integer>> e : this.spawnedStructuresByGroup.entrySet()) {
+			String group = e.getKey();
+			Map<ChunkCoordinate, Integer> map = e.getValue();
+			if (group == null || map == null) continue;
+			for (Entry<ChunkCoordinate, Integer> ce : map.entrySet()) {
+				if (ce.getKey() != null && ce.getValue() != null) {
+					this.groupIndex.add(group, ce.getKey(), ce.getValue().intValue());
+				}
+			}
+		}
 	}
 	
     public void saveStructureCache(LocalWorld world)
@@ -1139,6 +1626,7 @@ public class CustomStructurePlotter
 	public void loadStructureCache(LocalWorld world, Map<CustomStructure, List<ChunkCoordinate>> loadedStructures)
 	{
         this.bo4StructureCache.clear();
+        this.flatStructures.clear();
         
 		if(world.isBo4Enabled())
 		{
@@ -1171,10 +1659,9 @@ public class CustomStructurePlotter
 			loadPlottedChunks(world);			
 			loadSpawnedStructures(world);
 
-			for(ChunkCoordinate chunkCoord : this.bo4StructureCache.keySet())
+			for(ChunkCoordinate chunkCoord : this.flatStructures.keySet())
 			{
 				// This is an optimisation so that PlotStructures knows not to plot anything in this chunk
-				// TODO: This could easily exceed the capacity of the StructuresPerChunkCache, mostly defeating the point?
 				setChunkOccupied(chunkCoord);
 			}
 

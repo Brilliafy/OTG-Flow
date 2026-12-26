@@ -21,7 +21,6 @@ import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
 import javax.imageio.ImageIO;
-import javax.xml.bind.DatatypeConverter;
 
 import com.pg85.otg.OTG;
 import com.pg85.otg.common.LocalWorld;
@@ -268,18 +267,29 @@ public class LayerFromImage extends Layer
                 digest.update((byte) (e.getIntValue() >>> 8));
                 digest.update((byte) (e.getIntValue() >>> 0));
             });
-            try (InputStream in = new BufferedInputStream(Files.newInputStream(imageFile))) {
-                byte[] buf = new byte[8192];
+            try (InputStream in = new BufferedInputStream(Files.newInputStream(imageFile), 65536)) {
+                byte[] buf = new byte[65536];
                 int n;
                 while ((n = in.read(buf)) >= 0) {
                     digest.update(buf, 0, n);
                 }
             }
-            return DatatypeConverter.printHexBinary(digest.digest()).toLowerCase();
+            byte[] hash = digest.digest();
+            StringBuilder hex = new StringBuilder(hash.length * 2);
+            for (byte b : hash)
+            {
+                int v = b & 0xFF;
+                if (v < 16)
+                {
+                    hex.append('0');
+                }
+                hex.append(Integer.toHexString(v));
+            }
+            return hex.toString().toLowerCase(java.util.Locale.ROOT);
         }
 
         static void writeChunkData(int[] data, Path file) throws IOException {
-            try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new GZIPOutputStream(Files.newOutputStream(file))))) {
+            try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new GZIPOutputStream(Files.newOutputStream(file), 65536), 65536))) {
                 for (int i = 0; i < Chunk.SIZE * Chunk.SIZE; i++) {
                     out.writeShort(data[i]);
                 }
@@ -288,7 +298,7 @@ public class LayerFromImage extends Layer
 
         static short[] readChunkData(Path file) throws IOException {
             short[] data = new short[Chunk.SIZE * Chunk.SIZE];
-            try (DataInputStream in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(Files.newInputStream(file))))) {
+            try (DataInputStream in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(Files.newInputStream(file), 65536), 65536))) {
                 for (int i = 0; i < Chunk.SIZE * Chunk.SIZE; i++) {
                     data[i] = in.readShort();
                 }

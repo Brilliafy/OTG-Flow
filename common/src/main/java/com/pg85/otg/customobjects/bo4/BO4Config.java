@@ -74,7 +74,7 @@ public class BO4Config extends CustomObjectConfigFile
     public int minimumSizeLeft = -1;
     public int minimumSizeRight = -1;
 
-    public int timesSpawned = 0;
+    public java.util.concurrent.atomic.AtomicInteger timesSpawned = new java.util.concurrent.atomic.AtomicInteger(0);
 	
     public int branchFrequency;
     // Define groups that this BO3 belongs to with a range in chunks that members of each group should have to each other
@@ -1514,8 +1514,8 @@ public class BO4Config extends CustomObjectConfigFile
         	func.writeToStream(stream);
         }        
         
-        ArrayList<LocalMaterialData> materials = new ArrayList<LocalMaterialData>();
-        ArrayList<String> metaDataNames = new ArrayList<String>();
+        java.util.LinkedHashSet<LocalMaterialData> materials = new java.util.LinkedHashSet<LocalMaterialData>();
+        java.util.LinkedHashSet<String> metaDataNames = new java.util.LinkedHashSet<String>();
         int randomBlockCount = 0;
         int nonRandomBlockCount = 0;
         BO4BlockFunction[] blocks = getBlocks();
@@ -1527,20 +1527,17 @@ public class BO4Config extends CustomObjectConfigFile
         		for(BlockContainer blockContainer : ((BO4RandomBlockFunction)block).blockContainers)
         		{
                     LocalMaterialData material = blockContainer.material();
-                	if(!materials.contains(material))
-                	{
-                		materials.add(material);
-                	} 
+                    materials.add(material);
         		}
         	} else {
         		nonRandomBlockCount++;
         	}
         	       	
-        	if(block.material() != null && !materials.contains(block.material()))
+        	if(block.material() != null)
         	{
         		materials.add(block.material());
         	}        	
-        	if(block.hasTag() && !metaDataNames.contains(block.tagPath()))
+        	if(block.hasTag())
         	{
         		metaDataNames.add(block.tagPath());
         	}
@@ -1647,7 +1644,7 @@ public class BO4Config extends CustomObjectConfigFile
 
     public BO4Config readFromBO4DataFile(boolean getBlocks) throws InvalidConfigException
     {   	
-		try(DataInputStream in = new DataInputStream(new BufferedInputStream(CompressionUtils.newInflaterInputStream(this.reader.getFile().toPath()))))
+		try(DataInputStream in = new DataInputStream(new BufferedInputStream(CompressionUtils.newInflaterInputStream(this.reader.getFile().toPath()), 65536)))
 		{
 				// do something with data
 

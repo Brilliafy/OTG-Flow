@@ -1,6 +1,8 @@
 package com.pg85.otg.customobjects.structures;
 
 import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import com.pg85.otg.customobjects.bofunctions.ParticleFunction;
 import com.pg85.otg.util.ChunkCoordinate;
@@ -8,7 +10,7 @@ import com.pg85.otg.util.bo3.Rotation;
 
 public class ParticlesManager
 {
-	public HashSet<ParticleFunction<?>> particleData = new HashSet<ParticleFunction<?>>();
+	public Set<ParticleFunction<?>> particleData = ConcurrentHashMap.newKeySet();
 	
 	// TODO: Only used for BO4's, create BO4ParticlesManager?
     public void spawnParticles(ParticleFunction<?>[] particleDataInObject, CustomStructureCoordinate coordObject, ChunkCoordinate chunkCoordinate)

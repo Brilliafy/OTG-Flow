@@ -97,7 +97,7 @@ public class ReedGen extends Resource
             return;
         }
         
-        material = material.parseForWorld(world);
+        LocalMaterialData effectiveMaterial = this.material.parseForWorld(world);
         sourceBlocks.parseForWorld(world);
         
         LocalMaterialData worldMaterial = world.getMaterial(x, y - 1, z, chunkBeingPopulated);        
@@ -109,7 +109,7 @@ public class ReedGen extends Resource
         int n = 1 + rand.nextInt(2);
         for (int i1 = 0; i1 < n; i1++)
         {
-            world.setBlock(x, y + i1, z, this.material, null, chunkBeingPopulated, false);
+            world.setBlock(x, y + i1, z, effectiveMaterial, null, chunkBeingPopulated, false);
         }
     }
     

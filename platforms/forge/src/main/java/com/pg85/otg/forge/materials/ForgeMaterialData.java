@@ -18,7 +18,7 @@ public abstract class ForgeMaterialData extends LocalMaterialData
 {
     private static final Set<Block> PROBLEMATIC_BLOCKS = ImmutableSet.of(Blocks.PORTAL, Blocks.DISPENSER, Blocks.ACACIA_STAIRS, Blocks.BIRCH_STAIRS, Blocks.BRICK_STAIRS, Blocks.DARK_OAK_STAIRS, Blocks.JUNGLE_STAIRS, Blocks.NETHER_BRICK_STAIRS, Blocks.OAK_STAIRS, Blocks.PURPUR_STAIRS, Blocks.QUARTZ_STAIRS, Blocks.RED_SANDSTONE_STAIRS, Blocks.SANDSTONE_STAIRS, Blocks.SPRUCE_STAIRS, Blocks.STONE_BRICK_STAIRS, Blocks.STONE_STAIRS);
     private static final ForgeMaterialData BLANK = UnknownMaterialData.of(BLANK_NAME);
-    public static final StateMaterialData AIR = ofMinecraftBlockState(Blocks.AIR.getDefaultState());
+    public static final ForgeMaterialData AIR = ofMinecraftBlockState(Blocks.AIR.getDefaultState());
 
     ForgeMaterialData(int blockId)
     {
@@ -99,7 +99,7 @@ public abstract class ForgeMaterialData extends LocalMaterialData
         return block;
     }
 
-    public static StateMaterialData ofDefaultMaterial(DefaultMaterial defaultMaterial, int blockData)
+    public static ForgeMaterialData ofDefaultMaterial(DefaultMaterial defaultMaterial, int blockData)
     {
         return ofMinecraftBlockState(Block.getBlockById(defaultMaterial.id), blockData);
     }
@@ -109,13 +109,25 @@ public abstract class ForgeMaterialData extends LocalMaterialData
         return BlockMaterialData.of(block);
     }
 
+    /** Stock 9.7 API compatibility. */
+    public static ForgeMaterialData ofMinecraftBlock(Block block, String raw, boolean hasData)
+    {
+        return ofMinecraftBlockState(block.getDefaultState(), raw, hasData);
+    }
+
     @SuppressWarnings("deprecation")
-    public static StateMaterialData ofMinecraftBlockState(Block block, int blockData)
+    public static ForgeMaterialData ofMinecraftBlockState(Block block, int blockData)
     {
         return ofMinecraftBlockState(block.getStateFromMeta(blockData));
     }
 
-    public static StateMaterialData ofMinecraftBlockState(IBlockState state)
+    public static ForgeMaterialData ofMinecraftBlockState(IBlockState state)
+    {
+        return StateMaterialData.of(state);
+    }
+
+    /** Stock 9.7 API compatibility. */
+    public static ForgeMaterialData ofMinecraftBlockState(IBlockState state, String raw, boolean hasData)
     {
         return StateMaterialData.of(state);
     }

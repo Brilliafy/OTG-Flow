@@ -2,14 +2,12 @@ package com.pg85.otg.forge.materials;
 
 import com.pg85.otg.util.bo3.Rotation;
 
-import it.unimi.dsi.fastutil.objects.Reference2ReferenceMap;
-import it.unimi.dsi.fastutil.objects.Reference2ReferenceOpenHashMap;
 import net.minecraft.block.Block;
 import net.minecraft.block.state.IBlockState;
 
 class BlockMaterialData extends ForgeMaterialData
 {
-    private static final Reference2ReferenceMap<Block, BlockMaterialData> INSTANCES = new Reference2ReferenceOpenHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Block, BlockMaterialData> INSTANCES = new java.util.concurrent.ConcurrentHashMap<>();
     private StateMaterialData withDefaultBlockData;
     private final Block block;
 
@@ -51,7 +49,7 @@ class BlockMaterialData extends ForgeMaterialData
     @Override
     public StateMaterialData withBlockData(int newData)
     {
-        return ForgeMaterialData.ofMinecraftBlockState(this.block.getStateFromMeta(newData));
+        return StateMaterialData.of(this.block.getStateFromMeta(newData));
     }
 
     @Override

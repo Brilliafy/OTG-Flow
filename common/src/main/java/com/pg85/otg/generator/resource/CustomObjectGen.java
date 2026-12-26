@@ -16,7 +16,7 @@ import java.util.Random;
 
 public class CustomObjectGen extends Resource
 {	
-    private List<CustomObject> objects;
+    private volatile List<CustomObject> objects;
     private List<String> objectNames;
 
     public CustomObjectGen(BiomeConfig biomeConfig, List<String> args) throws InvalidConfigException
@@ -28,7 +28,6 @@ public class CustomObjectGen extends Resource
             args = new ArrayList<String>();
             args.add("UseWorld");
         }
-        objects = new ArrayList<CustomObject>();
         objectNames = new ArrayList<String>();
         for (String arg : args)
         {
@@ -38,15 +37,26 @@ public class CustomObjectGen extends Resource
     
     private List<CustomObject> getObjects(String worldName)
     {
-    	if(objects.isEmpty() && !objectNames.isEmpty())
-    	{
-            for (int i = 0; i < objectNames.size(); i ++)
+        List<CustomObject> local = this.objects;
+        if (local == null)
+        {
+            synchronized (this)
             {
-            	CustomObject object = OTG.getCustomObjectManager().getGlobalObjects().getObjectByName(objectNames.get(i), worldName);
-            	objects.add(object);	              	
+                local = this.objects;
+                if (local == null)
+                {
+                    ArrayList<CustomObject> built = new ArrayList<CustomObject>(objectNames.size());
+                    for (int i = 0; i < objectNames.size(); i++)
+                    {
+                        CustomObject object = OTG.getCustomObjectManager().getGlobalObjects().getObjectByName(objectNames.get(i), worldName);
+                        built.add(object);
+                    }
+                    local = java.util.Collections.unmodifiableList(built);
+                    this.objects = local;
+                }
             }
-    	}
-    	return objects;
+        }
+        return local;
     }
 
     @Override

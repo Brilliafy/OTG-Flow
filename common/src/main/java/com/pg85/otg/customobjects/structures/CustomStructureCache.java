@@ -22,6 +22,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.LinkedHashMap;
+import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 import java.util.Random;
 
@@ -34,7 +37,7 @@ public class CustomStructureCache
 	public static final int REGION_SIZE = 100;
 	
 	// BO3
-	private LRUCache<ChunkCoordinate, BO3CustomStructure> bo3StructureCache;
+	private final ConcurrentHashMap<ChunkCoordinate, BO3CustomStructure> bo3StructureCache = new ConcurrentHashMap<>();
 	
 	// BO4
 	
@@ -56,9 +59,8 @@ public class CustomStructureCache
     public CustomStructureCache(LocalWorld world)
     {
         this.world = world;
-        this.worldInfoChunks = new HashMap<ChunkCoordinate, StructureDataRegion>();
+        this.worldInfoChunks = new ConcurrentHashMap<ChunkCoordinate, StructureDataRegion>();
         this.plotter = new CustomStructurePlotter();
-        this.bo3StructureCache = new LRUCache<ChunkCoordinate, BO3CustomStructure>(400);
         loadStructureCache();
     }
     
@@ -85,12 +87,7 @@ public class CustomStructureCache
 	private void addToWorldInfoChunks(CustomStructure structure, ChunkCoordinate chunkCoordinate, boolean requiresSave)
 	{
 		ChunkCoordinate regionCoord = chunkCoordinate.toRegionCoord();
-		StructureDataRegion chunkRegion = this.worldInfoChunks.get(regionCoord);
-		if(chunkRegion == null)
-		{
-			chunkRegion = new StructureDataRegion();
-			this.worldInfoChunks.put(regionCoord, chunkRegion);
-		}
+		StructureDataRegion chunkRegion = this.worldInfoChunks.computeIfAbsent(regionCoord, k -> new StructureDataRegion());
 		chunkRegion.setStructure(chunkCoordinate.getRegionInternalX(), chunkCoordinate.getRegionInternalZ(), structure, requiresSave);
 	}
 
@@ -103,30 +100,47 @@ public class CustomStructureCache
 		}
 	}
 	
+    private static void mergeStructureData(CustomStructure target, CustomStructure source)
+    {
+        if(target == null || source == null || target == source || target.modDataManager == null || source.modDataManager == null)
+        {
+            return;
+        }
+        target.modDataManager.modData.addAll(source.modDataManager.modData);
+        target.particlesManager.particleData.addAll(source.particlesManager.particleData);
+        target.spawnerManager.spawnerData.addAll(source.spawnerManager.spawnerData);
+    }
+
     private void addToWorldInfoChunks(ChunkCoordinate chunkCoord, CustomStructure structure, boolean canOverride)
-    {    	
-		// Add Structure  to worldInfoChunks for /otg structure and spawners/particles/moddata
-		// Make sure not to override any ModData/Spawner/Particle data added by CustomObjects
-		if(worldInfoChunksContainsKey(chunkCoord))
-		{
-			CustomStructure existingObject = getFromWorldInfoChunks(chunkCoord);
-			if(existingObject != structure)
-			{
-				if(canOverride)
-				{
-					structure.modDataManager.modData.addAll(existingObject.modDataManager.modData);
-					structure.particlesManager.particleData.addAll(existingObject.particlesManager.particleData);
-					structure.spawnerManager.spawnerData.addAll(existingObject.spawnerManager.spawnerData);
-					addToWorldInfoChunks(structure, chunkCoord, true);
-				} else {
-					existingObject.modDataManager.modData.addAll(structure.modDataManager.modData);
-					existingObject.particlesManager.particleData.addAll(structure.particlesManager.particleData);
-					existingObject.spawnerManager.spawnerData.addAll(structure.spawnerManager.spawnerData);
-				}
-			}
-		} else {
-			addToWorldInfoChunks(structure, chunkCoord, true);	
-		}
+    {
+        // Fine-grained per-slot CAS merge: no region-wide bin lock held while merging data.
+        ChunkCoordinate regionCoord = chunkCoord.toRegionCoord();
+        int internalX = chunkCoord.getRegionInternalX();
+        int internalZ = chunkCoord.getRegionInternalZ();
+        StructureDataRegion region = this.worldInfoChunks.get(regionCoord);
+        if (region == null) {
+            StructureDataRegion fresh = new StructureDataRegion();
+            StructureDataRegion prev = this.worldInfoChunks.putIfAbsent(regionCoord, fresh);
+            region = prev != null ? prev : fresh;
+        }
+        while (true) {
+            CustomStructure existingObject = region.getStructure(internalX, internalZ);
+            if (existingObject == null) {
+                if (region.compareAndSetStructure(internalX, internalZ, null, structure, true)) {
+                    return;
+                }
+            } else if (existingObject == structure) {
+                return;
+            } else if (canOverride) {
+                mergeStructureData(structure, existingObject);
+                if (region.compareAndSetStructure(internalX, internalZ, existingObject, structure, true)) {
+                    return;
+                }
+            } else {
+                mergeStructureData(existingObject, structure);
+                return;
+            }
+        }
     }
     
     // TODO: This is only used for fetching spawner/particles/moddata,
@@ -140,7 +154,7 @@ public class CustomStructureCache
     
 	// Only used for Bukkit
     // TODO: Document this, remove if possible.
-    public void reloadBo3StructureCache(LocalWorld world)
+    public synchronized void reloadBo3StructureCache(LocalWorld world)
     {
         this.world = world;
         this.bo3StructureCache.clear();
@@ -149,34 +163,30 @@ public class CustomStructureCache
     public BO3CustomStructure getBo3StructureStart(Random worldRandom, int chunkX, int chunkZ)
     {
         ChunkCoordinate chunkCoord = ChunkCoordinate.fromChunkCoords(chunkX, chunkZ);
+        // Lock-free cache-hit fast path (99% of calls).
         BO3CustomStructure structureStart = bo3StructureCache.get(chunkCoord);
-
         if (structureStart != null)
         {
-            if(structureStart.start == null)
-            {
-            	return null;
-            }
-            return structureStart;
+            return structureStart.start == null ? null : structureStart;
         }
-        
-        // No structure found, create one
+
+        // Miss: compute deterministic BO3 start, then publish atomically (first writer wins).
+        BO3CustomStructure created = null;
         Random random = RandomHelper.getRandomForCoords(chunkX ^ 2, (chunkZ + 1) * 2, world.getSeed());
-       	BiomeConfig biomeConfig = world.getBiome(chunkX * 16 + 15, chunkZ * 16 + 15).getBiomeConfig();
-       	CustomStructureGen structureGen = biomeConfig.structureGen;
-        
+        BiomeConfig biomeConfig = world.getBiome(chunkX * 16 + 15, chunkZ * 16 + 15).getBiomeConfig();
+        CustomStructureGen structureGen = biomeConfig.structureGen;
         if (structureGen != null)
         {
             BO3CustomStructureCoordinate customObject = structureGen.getRandomObjectCoordinate(world, random, chunkX, chunkZ);
             if (customObject != null)
             {
-                structureStart = new BO3CustomStructure(world, customObject);
-                bo3StructureCache.put(chunkCoord, structureStart);
-                return structureStart;
+                created = new BO3CustomStructure(world, customObject);
             }
         }
-        bo3StructureCache.put(chunkCoord, new BO3CustomStructure(null));
-        return null;
+        BO3CustomStructure sentinel = created != null ? created : new BO3CustomStructure(null);
+        BO3CustomStructure prev = bo3StructureCache.putIfAbsent(chunkCoord, sentinel);
+        BO3CustomStructure resolved = prev != null ? prev : sentinel;
+        return resolved.start == null ? null : resolved;
     }
     
 	public void addBo3ToStructureCache(ChunkCoordinate chunkCoord, CustomStructure structure, boolean canOverride)
@@ -216,6 +226,12 @@ public class CustomStructureCache
     	plotter.plotStructures(this, this.world, rand, chunkCoord);
     }
 
+    /** Single-writer canonical planner lane: plots self + (+1X,+1Z) neighbours deterministically. */
+    public void planBo4ChunkDeterministic(ChunkCoordinate chunkCoord)
+    {
+        plotter.planChunkDeterministic(this, this.world, chunkCoord);
+    }
+
     // Only used by ObjectSpawner during population
 	public void spawnBo4Chunk(ChunkCoordinate chunkCoord, ChunkCoordinate chunkBeingPopulated)
 	{
@@ -240,30 +256,22 @@ public class CustomStructureCache
         OTG.log(LogMarker.INFO, "Saving structure and pregenerator data.");
 
         int maxWaitTime = 30;
-        try
+        if (this.world.getObjectSpawner().beginSave(maxWaitTime * 1000L))
         {
-            if(this.world.getObjectSpawner().lock.tryLock(maxWaitTime, TimeUnit.SECONDS))
+            try
             {
-                try
-                {
-                    saveStructureCache();
-                    this.world.getObjectSpawner().saveRequired = false;
-                }
-                finally
-                {
-                    this.world.getObjectSpawner().lock.unlock();
-                }
+                saveStructureCache();
+                this.world.getObjectSpawner().saveRequired = false;
             }
-            else
+            finally
             {
-                OTG.log(LogMarker.FATAL, "SaveToDisk waited on populate longer than " + maxWaitTime + " seconds, something went wrong!");
-                throw new RuntimeException("SaveToDisk waited on populate longer than " + maxWaitTime + " seconds, something went wrong!");
+                this.world.getObjectSpawner().endSave();
             }
         }
-        catch(InterruptedException e)
+        else
         {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException("SaveToDisk interrupted while trying to acquiring lock.", e);
+            OTG.log(LogMarker.FATAL, "SaveToDisk waited on populate longer than " + maxWaitTime + " seconds, something went wrong!");
+            throw new RuntimeException("SaveToDisk waited on populate longer than " + maxWaitTime + " seconds, something went wrong!");
         }
 
         OTG.log(LogMarker.INFO, "Structure and pregenerator data saved.");
@@ -283,7 +291,7 @@ public class CustomStructureCache
 	{		
 		OTG.log(LogMarker.DEBUG, "Loading structures and pre-generator data");
 
-        this.worldInfoChunks = new HashMap<ChunkCoordinate, StructureDataRegion>();
+        this.worldInfoChunks = new ConcurrentHashMap<ChunkCoordinate, StructureDataRegion>();
 		
     	Map<CustomStructure, List<ChunkCoordinate>> loadedStructures = CustomStructureFileManager.loadStructureData(this.world);
 		if(loadedStructures != null)

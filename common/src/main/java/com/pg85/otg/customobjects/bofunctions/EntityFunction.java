@@ -100,26 +100,21 @@ public abstract class EntityFunction<T extends CustomObjectConfigFile> extends E
     }
 
     private String metaDataTag;
+    private boolean metaDataProcessed;
     public String getMetaData()
     {
-    	if(nameTagOrNBTFileName != null && nameTagOrNBTFileName.length() > 0 && metaDataTag == null)
+    	if(nameTagOrNBTFileName != null && nameTagOrNBTFileName.length() > 0 && metaDataTag == null && !metaDataProcessed)
     	{
+    		metaDataProcessed = true;
     		File metaDataFile = new File(nameTagOrNBTFileName);
     		StringBuilder stringbuilder = new StringBuilder();
     	    if(metaDataFile.exists())
     	    {
-    			try {
-    				BufferedReader reader = new BufferedReader(new FileReader(metaDataFile));
-    				try {
-    					String line = reader.readLine();
-
-    				    while (line != null) {
-    				    	stringbuilder.append(line);
-    				        //sb.append(System.lineSeparator());
-    				        line = reader.readLine();
-    				    }
-    				} finally {
-    					reader.close();
+    			try (BufferedReader reader = new BufferedReader(new FileReader(metaDataFile), 16384)) {
+    				String line = reader.readLine();
+    				while (line != null) {
+    					stringbuilder.append(line);
+    					line = reader.readLine();
     				}
     			} catch (FileNotFoundException e1) {
     				e1.printStackTrace();

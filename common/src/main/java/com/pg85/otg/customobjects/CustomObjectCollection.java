@@ -7,409 +7,426 @@ import com.pg85.otg.util.minecraft.defaults.TreeType;
 
 import java.io.File;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Represents a collection of custom objects. Those objects can be loaded from a
- * directory, or can be loaded manually and then added to this collection.
- *
+ * Thread-safe custom object registry with lock-free cache reads and per-object load locks.
+ * Disk I/O and BO3/BO4 parsing never hold the global {@code indexingFilesLock}.
  */
 public class CustomObjectCollection
 {
-	private Object indexingFilesLock = new Object();
-	
-    private ArrayList<CustomObject> objectsGlobalObjects = new ArrayList<CustomObject>();
-    private HashMap<String, CustomObject> objectsByNameGlobalObjects = new HashMap<String, CustomObject>();
-    private ArrayList<String> objectsNotFoundGlobalObjects = new ArrayList<String>();
+    private final Object indexingFilesLock = new Object();
 
-    private HashMap<String, ArrayList<CustomObject>> objectsPerWorld = new HashMap<String, ArrayList<CustomObject>>();
-    private HashMap<String, HashMap<String, CustomObject>> objectsByNamePerWorld = new HashMap<String, HashMap<String, CustomObject>>();
-    private HashMap<String, ArrayList<String>> objectsNotFoundPerWorld = new HashMap<String, ArrayList<String>>();
+    private final ConcurrentHashMap<String, CustomObject> objectsByNameGlobalObjects = new ConcurrentHashMap<String, CustomObject>();
+    private final Set<String> objectsNotFoundGlobalObjects = ConcurrentHashMap.newKeySet();
 
-    private HashMap<String, File> customObjectFilesGlobalObjects = null;
-    private HashMap<String, HashMap<String, File>> customObjectFilesPerWorld = new HashMap<String, HashMap<String, File>>();
+    private final ConcurrentHashMap<String, ConcurrentHashMap<String, CustomObject>> objectsByNamePerWorld = new ConcurrentHashMap<String, ConcurrentHashMap<String, CustomObject>>();
+    private final ConcurrentHashMap<String, Set<String>> objectsNotFoundPerWorld = new ConcurrentHashMap<String, Set<String>>();
+
+    private volatile HashMap<String, File> customObjectFilesGlobalObjects = null;
+    private final ConcurrentHashMap<String, HashMap<String, File>> customObjectFilesPerWorld = new ConcurrentHashMap<String, HashMap<String, File>>();
+
+    // Per-object load monitors (supports recursive sub-object loading without CHM.computeIfAbsent deadlock).
+    private final ConcurrentHashMap<String, Object> loadLocks = new ConcurrentHashMap<String, Object>();
+
+    // Lock-free telemetry counters (read via reflection by WorldFlow Diag).
+    public static final AtomicLong OBJ_HITS = new AtomicLong();
+    public static final AtomicLong OBJ_MISSES = new AtomicLong();
+    public static final AtomicLong OBJ_NOT_FOUND_HITS = new AtomicLong();
+    public static final AtomicLong OBJ_LOAD_NANOS = new AtomicLong();
+    public static final AtomicLong OBJ_MAX_LOAD_NANOS = new AtomicLong();
+    public static final AtomicLong OBJ_WAIT_NANOS = new AtomicLong();
+    public static final AtomicLong OBJ_MAX_WAIT_NANOS = new AtomicLong();
+
+    private static final long SLOW_LOG_NANOS = 50_000_000L;
+
+    public static String snapshotMetrics()
+    {
+        long hits = OBJ_HITS.get();
+        long misses = OBJ_MISSES.get();
+        long loadNs = OBJ_LOAD_NANOS.get();
+        long maxLoadNs = OBJ_MAX_LOAD_NANOS.get();
+        long waitNs = OBJ_WAIT_NANOS.get();
+        long maxWaitNs = OBJ_MAX_WAIT_NANOS.get();
+        return String.format(Locale.ROOT,
+                "hit=%d miss=%d nf=%d loadTot=%.0fms loadMax=%.1fms waitTot=%.0fms waitMax=%.1fms",
+                hits, misses, OBJ_NOT_FOUND_HITS.get(),
+                loadNs / 1_000_000.0, maxLoadNs / 1_000_000.0,
+                waitNs / 1_000_000.0, maxWaitNs / 1_000_000.0);
+    }
 
     private CustomObject loadObject(File file, String worldName)
     {
-    	synchronized(indexingFilesLock)
-    	{
-	        CustomObject object = null;
-	        // Try to load single file
-	        if (file.isFile())
-	        {
-	            // Get name and extension
-	            String fileName = file.getName();
-	            int index = fileName.lastIndexOf('.');
-	            // If we come across a directory descend into it without enabling
-	            // the objects
-	            if (index != -1)
-	            {
-	                String objectType = fileName.substring(index + 1, fileName.length());
-	                String objectName = fileName.substring(0, index);
-	
-	                // Get the object
-	                CustomObjectLoader loader = OTG.getCustomObjectManager().getObjectLoaders().get(
-	                        objectType.toLowerCase());
-	                if (loader != null)
-	                {
-	                    object = loader.loadFromFile(objectName, file);
-	
-	                    if (worldName != null)
-	                    {
-	                        ArrayList<CustomObject> worldObjects = objectsPerWorld.get(worldName);
-	                        if (worldObjects == null)
-	                        {
-	                            worldObjects = new ArrayList<CustomObject>();
-	                            objectsPerWorld.put(worldName, worldObjects);
-	                        }
-	                        worldObjects.add(object);
-	                    } else {
-	                        objectsGlobalObjects.add(object);
-	                    }
-	
-	                    if (!object.onEnable() || !object.loadChecks())
-	                    {
-	                        // Remove the object
-	                        removeLoadedObject(worldName, object);
-							
-							// Try bo4
-							loader = OTG.getCustomObjectManager().getObjectLoaders().get("bo4");
-							if (loader != null)
-							{
-								object = loader.loadFromFile(objectName, file);
-								if (worldName != null)
-								{
-									ArrayList<CustomObject> worldObjects = objectsPerWorld.get(worldName);
-									if (worldObjects == null)
-									{
-										worldObjects = new ArrayList<CustomObject>();
-										objectsPerWorld.put(worldName, worldObjects);
-									}
-									worldObjects.add(object);
-								} else {
-									objectsGlobalObjects.add(object);
-								}
+        long t0 = System.nanoTime();
+        CustomObject object = null;
+        try
+        {
+            if (file.isFile())
+            {
+                String fileName = file.getName();
+                int index = fileName.lastIndexOf('.');
+                if (index != -1)
+                {
+                    String objectType = fileName.substring(index + 1);
+                    String objectName = fileName.substring(0, index);
 
-								if (!object.onEnable() || !object.loadChecks())
-								{
-									// Remove the object
-									removeLoadedObject(worldName, object);
-									return null;
-								}
-							}
-	                    }
-	                }
-	            }
-	        } else {
-	            OTG.log(LogMarker.FATAL, "Given path does not exist: " + file.getAbsolutePath());
-	            throw new RuntimeException("Given path does not exist: " + file.getAbsolutePath());
-	        }
-	        return object;
-    	}
+                    CustomObjectLoader loader = OTG.getCustomObjectManager().getObjectLoaders().get(
+                            objectType.toLowerCase());
+                    if (loader != null)
+                    {
+                        object = loader.loadFromFile(objectName, file);
+                        addToObjectList(worldName, object);
+
+                        if (!object.onEnable() || !object.loadChecks())
+                        {
+                            removeLoadedObject(worldName, object);
+
+                            // Skip redundant re-read/re-parse when the file was already loaded as bo4.
+                            if ("bo4".equalsIgnoreCase(objectType))
+                            {
+                                return null;
+                            }
+
+                            // Try bo4 fallback
+                            loader = OTG.getCustomObjectManager().getObjectLoaders().get("bo4");
+                            if (loader != null)
+                            {
+                                object = loader.loadFromFile(objectName, file);
+                                addToObjectList(worldName, object);
+
+                                if (!object.onEnable() || !object.loadChecks())
+                                {
+                                    removeLoadedObject(worldName, object);
+                                    return null;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                OTG.log(LogMarker.FATAL, "Given path does not exist: " + file.getAbsolutePath());
+                throw new RuntimeException("Given path does not exist: " + file.getAbsolutePath());
+            }
+            return object;
+        }
+        finally
+        {
+            long dur = System.nanoTime() - t0;
+            OBJ_LOAD_NANOS.addAndGet(dur);
+            OBJ_MAX_LOAD_NANOS.accumulateAndGet(dur, Math::max);
+            if (dur >= SLOW_LOG_NANOS)
+            {
+                OTG.log(LogMarker.INFO, String.format(Locale.ROOT,
+                        "[OTG-Flow SlowObj] load=%.1fms file=%s world=%s thread=%s",
+                        dur / 1_000_000.0, file.getName(), worldName, Thread.currentThread().getName()));
+            }
+        }
     }
-          
+
+    private void addToObjectList(String worldName, CustomObject object)
+    {
+        // Removed unused CopyOnWriteArrayList tracking (O(N^2) copy on every BO3/BO4 load).
+    }
+
     private void removeLoadedObject(String worldName, CustomObject object)
     {
         if (worldName != null)
         {
-            HashMap<String, CustomObject> worldObjectsByName = objectsByNamePerWorld.get(worldName);
-            if(worldObjectsByName != null)
+            ConcurrentHashMap<String, CustomObject> worldObjectsByName = objectsByNamePerWorld.get(worldName);
+            if (worldObjectsByName != null)
             {
-	            worldObjectsByName.remove(object.getName().toLowerCase());
-	            if (worldObjectsByName.size() == 0)
-	            {
-	            	objectsByNamePerWorld.remove(worldName, worldObjectsByName);
-	            }
+                worldObjectsByName.remove(toLowerIfNeeded(object.getName()));
             }
-            
-            ArrayList<CustomObject> worldObjects = objectsPerWorld.get(worldName);
-            worldObjects.remove(object);
-            if (worldObjects.size() == 0)
-            {
-                objectsPerWorld.remove(worldName, worldObjects);
-            }
-        } else {
-            objectsGlobalObjects.remove(object);
         }
+    }
+
+    private static String toLowerIfNeeded(String s)
+    {
+        for (int i = 0; i < s.length(); i++)
+        {
+            char c = s.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || c >= 128)
+            {
+                return s.toLowerCase(Locale.ROOT);
+            }
+        }
+        return s;
     }
 
     /**
      * Adds an object to the list of loaded objects. If an object with the same name
      * (case insensitive) already exists, nothing happens.
-     * 
-     * @param object The object to add to the list of loaded objects.
      */
     public void addLoadedGlobalObject(CustomObject object)
     {
-    	synchronized(indexingFilesLock)
-    	{
-	        String lowerCaseName = object.getName().toLowerCase();
-	        if (!objectsByNameGlobalObjects.containsKey(lowerCaseName))
-	        {
-	            objectsByNameGlobalObjects.put(lowerCaseName, object);
-	            objectsGlobalObjects.add(object);
-	        }
-    	}
+        objectsByNameGlobalObjects.putIfAbsent(toLowerIfNeeded(object.getName()), object);
     }
 
     public void unloadCustomObjectFiles()
     {
-    	synchronized(indexingFilesLock)
-    	{
-	        objectsGlobalObjects.clear();
-	        objectsByNameGlobalObjects.clear();
-	        objectsNotFoundGlobalObjects.clear();
-    		
-	        objectsPerWorld.clear();
-	        objectsByNamePerWorld.clear();
-	        objectsNotFoundPerWorld.clear();	
-    	}
+        synchronized (indexingFilesLock)
+        {
+            objectsByNameGlobalObjects.clear();
+            objectsNotFoundGlobalObjects.clear();
+
+            objectsByNamePerWorld.clear();
+            objectsNotFoundPerWorld.clear();
+            loadLocks.clear();
+        }
     }
-    
+
     public void reloadCustomObjectFiles()
     {
-    	synchronized(indexingFilesLock)
-    	{
-	        objectsGlobalObjects.clear();
-	        objectsByNameGlobalObjects.clear();
-	        objectsNotFoundGlobalObjects.clear();
-	
-	        objectsPerWorld.clear();
-	        objectsByNamePerWorld.clear();
-	        objectsNotFoundPerWorld.clear();
-	
-	        customObjectFilesGlobalObjects = null;
-	        customObjectFilesPerWorld.clear();
-    	}
+        synchronized (indexingFilesLock)
+        {
+            objectsByNameGlobalObjects.clear();
+            objectsNotFoundGlobalObjects.clear();
+
+            objectsByNamePerWorld.clear();
+            objectsNotFoundPerWorld.clear();
+
+            customObjectFilesGlobalObjects = null;
+            customObjectFilesPerWorld.clear();
+            loadLocks.clear();
+        }
     }
 
     public ArrayList<String> getAllBONamesForWorld(String worldName)
     {
-    	HashMap<String, File> files = customObjectFilesPerWorld.get(worldName);
-    	return files == null ? null : new ArrayList<String>(files.keySet());
+        HashMap<String, File> files = customObjectFilesPerWorld.get(worldName);
+        return files == null ? null : new ArrayList<String>(files.keySet());
     }
-    
+
     public CustomObject getObjectByName(String name, String worldName)
     {
-    	synchronized(indexingFilesLock)
-    	{
-    		return getObjectByName(name, worldName, true);
-    	}
+        return getObjectByName(name, worldName, true);
     }
-    
+
     public void indexGlobalObjectsFolder()
     {
-    	synchronized(indexingFilesLock)
-    	{
-	        if (customObjectFilesGlobalObjects == null)
-	        {
-    			OTG.log(LogMarker.INFO, "Indexing GlobalObjects folder.");
-	            customObjectFilesGlobalObjects = new HashMap<String, File>();
-	            if (new File(OTG.getEngine().getOTGRootFolder() + File.separator + "GlobalObjects").exists())
-	            {
-	                indexAllCustomObjectFilesInDir(new File(OTG.getEngine().getOTGRootFolder() + File.separator + "GlobalObjects"), customObjectFilesGlobalObjects);
-	            }
-	
-	            // Add vanilla custom objects
-	            for (TreeType type : TreeType.values())
-	            {
-	                addLoadedGlobalObject(new TreeObject(type));
-	            }
-    			OTG.log(LogMarker.INFO, "GlobalObjects folder indexed.");
-	        }
-    	}
+        if (customObjectFilesGlobalObjects != null)
+        {
+            return;
+        }
+        synchronized (indexingFilesLock)
+        {
+            if (customObjectFilesGlobalObjects == null)
+            {
+                OTG.log(LogMarker.INFO, "Indexing GlobalObjects folder.");
+                HashMap<String, File> map = new HashMap<String, File>();
+                if (new File(OTG.getEngine().getOTGRootFolder() + File.separator + "GlobalObjects").exists())
+                {
+                    indexAllCustomObjectFilesInDir(new File(OTG.getEngine().getOTGRootFolder() + File.separator + "GlobalObjects"), map);
+                }
+
+                // Add vanilla custom objects
+                for (TreeType type : TreeType.values())
+                {
+                    addLoadedGlobalObject(new TreeObject(type));
+                }
+                customObjectFilesGlobalObjects = map;
+                OTG.log(LogMarker.INFO, "GlobalObjects folder indexed.");
+            }
+        }
     }
-    
+
     public void indexWorldObjectsFolder(String worldName)
     {
-    	synchronized(indexingFilesLock)
-    	{
-	        if (worldName != null && !customObjectFilesPerWorld.containsKey(worldName))
-	        {
-	    		OTG.log(LogMarker.INFO, "Indexing WorldObjects folder for world " + worldName);
-	            HashMap<String, File> worldCustomObjectFiles = new HashMap<String, File>();
-	            customObjectFilesPerWorld.put(worldName, worldCustomObjectFiles);
-	            if (worldName != null && new File(OTG.getEngine().getOTGRootFolder() + File.separator + PluginStandardValues.PresetsDirectoryName + File.separator + worldName + File.separator + "WorldObjects").exists())
-	            {
-	                indexAllCustomObjectFilesInDir(
-	                        new File(OTG.getEngine().getOTGRootFolder() + File.separator + PluginStandardValues.PresetsDirectoryName + File.separator + worldName + File.separator + "WorldObjects"),
-	                        worldCustomObjectFiles);
-	            }
-	    		OTG.log(LogMarker.INFO, "WorldObjects folder for world " + worldName + " indexed.");
-	        }
-    	}
+        if (worldName == null || customObjectFilesPerWorld.containsKey(worldName))
+        {
+            return;
+        }
+        synchronized (indexingFilesLock)
+        {
+            if (!customObjectFilesPerWorld.containsKey(worldName))
+            {
+                OTG.log(LogMarker.INFO, "Indexing WorldObjects folder for world " + worldName);
+                HashMap<String, File> worldCustomObjectFiles = new HashMap<String, File>();
+                if (new File(OTG.getEngine().getOTGRootFolder() + File.separator + PluginStandardValues.PresetsDirectoryName + File.separator + worldName + File.separator + "WorldObjects").exists())
+                {
+                    indexAllCustomObjectFilesInDir(
+                            new File(OTG.getEngine().getOTGRootFolder() + File.separator + PluginStandardValues.PresetsDirectoryName + File.separator + worldName + File.separator + "WorldObjects"),
+                            worldCustomObjectFiles);
+                }
+                customObjectFilesPerWorld.put(worldName, worldCustomObjectFiles);
+                OTG.log(LogMarker.INFO, "WorldObjects folder for world " + worldName + " indexed.");
+            }
+        }
     }
-    
+
     /**
      * Gets the object with the given name.
-     * 
-     * @param name Name of the object.
-     * @return The object, or null if not found.
+     * Fast path is completely lock-free; disk loads synchronize only per-object key.
      */
     public CustomObject getObjectByName(String name, String worldName, boolean searchGlobalObjects)
     {
-    	synchronized(indexingFilesLock)
-    	{
-	        worldName = worldName == null ? null : OTG.getEngine().getPresetName(worldName);
-	        // OTG.log(LogMarker.INFO, "getObjectByName " + worldName != null ? worldName : "");
-	
-	        CustomObject object = null;
-	
-	        // Check if the object has been cached
-	
-	        if (worldName != null)
-	        {
-	            if (worldName.equals("overworld"))
-	            {
-	                worldName = OTG.getEngine().getPresetName("overworld");
-	            }
-	
-	            HashMap<String, CustomObject> worldObjectsByName = objectsByNamePerWorld.get(worldName);
-	            if (worldObjectsByName != null)
-	            {
-	                object = worldObjectsByName.get(name.toLowerCase());
-	            }
-	        }
-	
-	        boolean bSearchedWorldObjects = false;
-	
-	        if (object == null && worldName != null)
-	        {
-	            ArrayList<String> worldObjectsNotFoundByName = objectsNotFoundPerWorld.get(worldName);
-	            if (worldObjectsNotFoundByName != null && worldObjectsNotFoundByName.contains(name.toLowerCase()))
-	            {
-	            	// TODO: If a user adds a new object while the game is running, it won't be picked up, even when developermode:true.
-	                bSearchedWorldObjects = true;
-	            }
-	        }
-	
-	        // Only check the GlobalObjects if the WorldObjects directory has already been searched
-	        if (object == null && searchGlobalObjects && (worldName == null || bSearchedWorldObjects))
-	        {
-	            object = objectsByNameGlobalObjects.get(name.toLowerCase());
-	        }
-	
-	        if (object != null)
-	        {
-	            return object;
-	        }
-	
-	        if (name.equalsIgnoreCase("UseWorld") || name.equalsIgnoreCase("UseWorldAll"))
-	        {
-	            // OTG.log(LogMarker.INFO, "UseWorld is not used by OTG, skipping it.");
-	            return null;
-	        } else if (name.equalsIgnoreCase("UseBiome") || name.equalsIgnoreCase("UseBiomeAll"))
-	        {
-	            // OTG.log(LogMarker.INFO, "UseBiome is not used by OTG, skipping it.");
-	            return null;
-	        }
-	
-	        // Check if the object has been queried before but could not be found
-	
-	        boolean bSearchedGlobalObjects = false;
-	
-	        if (objectsNotFoundGlobalObjects != null && objectsNotFoundGlobalObjects.contains(name.toLowerCase()))
-	        {
-	        	// TODO: If a user adds a new object while the game is running, it won't be picked up, even when developermode:true.
-	            bSearchedGlobalObjects = true;
-	        }
-	
-	        if ((!searchGlobalObjects || bSearchedGlobalObjects) && (worldName == null || bSearchedWorldObjects))
-	        {
-	            return null;
-	        }
-	
-	        // Index GlobalObjects and WorldObjects directories
-	
-	        indexGlobalObjectsFolder();
-	        indexWorldObjectsFolder(worldName);
-	
-	        // Search WorldObjects
-	
-	        if (worldName != null && !bSearchedWorldObjects)
-	        {
-	            HashMap<String, File> worldCustomObjectFiles = customObjectFilesPerWorld.get(worldName);
-	            if (worldCustomObjectFiles != null)
-	            {
-	                File searchForFile = worldCustomObjectFiles.get(name.toLowerCase());
-	                if (searchForFile != null)
-	                {
-	                    object = loadObject(searchForFile, worldName);
-	
-	                    if (object != null)
-	                    {
-	                        HashMap<String, CustomObject> worldObjectsByName = objectsByNamePerWorld.get(worldName);
-	                        if (worldObjectsByName == null)
-	                        {
-	                            worldObjectsByName = new HashMap<String, CustomObject>();
-	                            objectsByNamePerWorld.put(worldName, worldObjectsByName);
-	                        }
-	                        worldObjectsByName.put(name.toLowerCase(), object);
-	                        return object;
-	                    } else {
-	                        if (OTG.getPluginConfig().spawnLog)
-	                        {
-	                            OTG.log(LogMarker.WARN,
-	                                    "Could not load BO2/BO3, it probably contains errors: " + searchForFile);
-	                        }
-	                        return null;
-	                    }
-	                }
-	            }
-	
-	            // Not found
-	            ArrayList<String> worldObjectsNotFound = objectsNotFoundPerWorld.get(worldName);
-	            if (worldObjectsNotFound == null)
-	            {
-	                worldObjectsNotFound = new ArrayList<String>();
-	                objectsNotFoundPerWorld.put(worldName, worldObjectsNotFound);
-	            }
-	            worldObjectsNotFound.add(name.toLowerCase());
-	        }
-	
-	        // Search GlobalObjects
-	
-	        if (searchGlobalObjects && !bSearchedGlobalObjects)
-	        {
-	            object = objectsByNameGlobalObjects.get(name.toLowerCase());
-	
-	            if (object != null)
-	            {
-	                return object;
-	            }
-	
-	            File searchForFile = customObjectFilesGlobalObjects.get(name.toLowerCase());
-	
-	            if (searchForFile != null)
-	            {
-	                object = loadObject(searchForFile, worldName);
-	
-	                if (object != null)
-	                {
-	                    objectsByNameGlobalObjects.put(name.toLowerCase(), object);
-	                    return object;
-	                } else
-	                {
-	                    if (OTG.getPluginConfig().spawnLog)
-	                    {
-	                        OTG.log(LogMarker.WARN,
-	                                "Could not load BO2/BO3, it probably contains errors: " + searchForFile);
-	                    }
-	                    return null;
-	                }
-	            }
-	
-	            // Not Found
-	            objectsNotFoundGlobalObjects.add(name.toLowerCase());
-	        }
-	
-	        if (OTG.getPluginConfig().spawnLog)
-	        {
-	            OTG.log(LogMarker.WARN,
-	                    "Could not find BO2/BO3 " + name + " in GlobalObjects " + (worldName != null ? "and WorldObjects" : "") + " directory " + (worldName != null ? "for world " + worldName : "") + ".");
-	        }
-	
-	        return null;
-    	}
+        worldName = worldName == null ? null : OTG.getEngine().getPresetName(worldName);
+        if (worldName != null && worldName.equals("overworld"))
+        {
+            worldName = OTG.getEngine().getPresetName("overworld");
+        }
+        final String lowerName = toLowerIfNeeded(name);
+
+        // 1. Lock-free fast path
+        CustomObject object = lookupCached(lowerName, worldName, searchGlobalObjects);
+        if (object != null)
+        {
+            OBJ_HITS.incrementAndGet();
+            return object;
+        }
+
+        if (lowerName.equals("useworld") || lowerName.equals("useworldall")
+                || lowerName.equals("usebiome") || lowerName.equals("usebiomeall"))
+        {
+            return null;
+        }
+
+        boolean bSearchedWorldObjects = false;
+        if (worldName != null)
+        {
+            Set<String> nfWorld = objectsNotFoundPerWorld.get(worldName);
+            if (nfWorld != null && nfWorld.contains(lowerName))
+            {
+                bSearchedWorldObjects = true;
+            }
+        }
+        boolean bSearchedGlobalObjects = objectsNotFoundGlobalObjects.contains(lowerName);
+        if ((!searchGlobalObjects || bSearchedGlobalObjects) && (worldName == null || bSearchedWorldObjects))
+        {
+            OBJ_NOT_FOUND_HITS.incrementAndGet();
+            return null;
+        }
+
+        // 2. Ensure directories are indexed (no-op fast path after first init)
+        indexGlobalObjectsFolder();
+        indexWorldObjectsFolder(worldName);
+
+        // 3. Per-object load lock so distinct BO3/BO4 files parse in true parallel
+        OBJ_MISSES.incrementAndGet();
+        String lockKey = (worldName != null ? worldName : "") + "\0" + lowerName;
+        Object keyLock = loadLocks.computeIfAbsent(lockKey, k -> new Object());
+        long waitStart = System.nanoTime();
+        synchronized (keyLock)
+        {
+            long waited = System.nanoTime() - waitStart;
+            if (waited > 100_000L)
+            {
+                OBJ_WAIT_NANOS.addAndGet(waited);
+                OBJ_MAX_WAIT_NANOS.accumulateAndGet(waited, Math::max);
+                if (waited >= SLOW_LOG_NANOS)
+                {
+                    OTG.log(LogMarker.INFO, String.format(Locale.ROOT,
+                            "[OTG-Flow SlowObjWait] wait=%.1fms obj=%s world=%s thread=%s",
+                            waited / 1_000_000.0, lowerName, worldName, Thread.currentThread().getName()));
+                }
+            }
+
+            // Re-check cache after acquiring per-object lock
+            object = lookupCached(lowerName, worldName, searchGlobalObjects);
+            if (object != null)
+            {
+                return object;
+            }
+
+            // Search WorldObjects
+            if (worldName != null && !bSearchedWorldObjects)
+            {
+                Set<String> nfWorld = objectsNotFoundPerWorld.computeIfAbsent(worldName, k -> ConcurrentHashMap.newKeySet());
+                if (!nfWorld.contains(lowerName))
+                {
+                    HashMap<String, File> worldCustomObjectFiles = customObjectFilesPerWorld.get(worldName);
+                    if (worldCustomObjectFiles != null)
+                    {
+                        File searchForFile = worldCustomObjectFiles.get(lowerName);
+                        if (searchForFile != null)
+                        {
+                            object = loadObject(searchForFile, worldName);
+                            if (object != null)
+                            {
+                                ConcurrentHashMap<String, CustomObject> worldObjectsByName = objectsByNamePerWorld.computeIfAbsent(
+                                        worldName, k -> new ConcurrentHashMap<String, CustomObject>());
+                                worldObjectsByName.put(lowerName, object);
+                                return object;
+                            } else {
+                                if (OTG.getPluginConfig().spawnLog)
+                                {
+                                    OTG.log(LogMarker.WARN,
+                                            "Could not load BO2/BO3, it probably contains errors: " + searchForFile);
+                                }
+                                return null;
+                            }
+                        }
+                    }
+                    nfWorld.add(lowerName);
+                }
+            }
+
+            // Search GlobalObjects
+            if (searchGlobalObjects && !bSearchedGlobalObjects && !objectsNotFoundGlobalObjects.contains(lowerName))
+            {
+                object = objectsByNameGlobalObjects.get(lowerName);
+                if (object != null)
+                {
+                    return object;
+                }
+
+                HashMap<String, File> globalFiles = customObjectFilesGlobalObjects;
+                File searchForFile = globalFiles != null ? globalFiles.get(lowerName) : null;
+                if (searchForFile != null)
+                {
+                    object = loadObject(searchForFile, worldName);
+                    if (object != null)
+                    {
+                        objectsByNameGlobalObjects.put(lowerName, object);
+                        return object;
+                    } else {
+                        if (OTG.getPluginConfig().spawnLog)
+                        {
+                            OTG.log(LogMarker.WARN,
+                                    "Could not load BO2/BO3, it probably contains errors: " + searchForFile);
+                        }
+                        return null;
+                    }
+                }
+
+                objectsNotFoundGlobalObjects.add(lowerName);
+            }
+        }
+
+        if (OTG.getPluginConfig().spawnLog)
+        {
+            OTG.log(LogMarker.WARN,
+                    "Could not find BO2/BO3 " + name + " in GlobalObjects " + (worldName != null ? "and WorldObjects" : "") + " directory " + (worldName != null ? "for world " + worldName : "") + ".");
+        }
+
+        return null;
+    }
+
+    private CustomObject lookupCached(String lowerName, String worldName, boolean searchGlobalObjects)
+    {
+        if (worldName != null)
+        {
+            ConcurrentHashMap<String, CustomObject> worldObjectsByName = objectsByNamePerWorld.get(worldName);
+            if (worldObjectsByName != null)
+            {
+                CustomObject obj = worldObjectsByName.get(lowerName);
+                if (obj != null)
+                {
+                    return obj;
+                }
+            }
+            if (searchGlobalObjects)
+            {
+                Set<String> nfWorld = objectsNotFoundPerWorld.get(worldName);
+                if (nfWorld != null && nfWorld.contains(lowerName))
+                {
+                    return objectsByNameGlobalObjects.get(lowerName);
+                }
+            }
+            return null;
+        }
+        return searchGlobalObjects ? objectsByNameGlobalObjects.get(lowerName) : null;
     }
 
     private void indexAllCustomObjectFilesInDir(File searchDir, HashMap<String, File> customObjectFiles)
@@ -418,27 +435,25 @@ public class CustomObjectCollection
         {
             if (searchDir.isDirectory())
             {
-                for (File fileInDir : searchDir.listFiles())
+                File[] files = searchDir.listFiles();
+                if (files == null)
+                {
+                    return;
+                }
+                for (File fileInDir : files)
                 {
                     if (fileInDir.isDirectory())
                     {
                         indexAllCustomObjectFilesInDir(fileInDir, customObjectFiles);
                     } else
                     {
-                        if (fileInDir.getName().toLowerCase().endsWith(
-                                ".bo4data") || fileInDir.getName().toLowerCase().endsWith(
-                                        ".bo4") || fileInDir.getName().toLowerCase().endsWith(
-                                                ".bo3") || fileInDir.getName().toLowerCase().endsWith(".bo2"))
+                        String lower = fileInDir.getName().toLowerCase();
+                        if (lower.endsWith(".bo4data") || lower.endsWith(".bo4") || lower.endsWith(".bo3") || lower.endsWith(".bo2"))
                         {
-                            if (fileInDir.getName().toLowerCase().endsWith(
-                                    ".bo4data") || !customObjectFiles.containsKey(
-                                            fileInDir.getName().toLowerCase().replace(".bo4data", "").replace(".bo4",
-                                                    "").replace(".bo3", "").replace(".bo2", "")))
+                            String key = lower.replace(".bo4data", "").replace(".bo4", "").replace(".bo3", "").replace(".bo2", "");
+                            if (lower.endsWith(".bo4data") || !customObjectFiles.containsKey(key))
                             {
-                                customObjectFiles.put(
-                                        fileInDir.getName().toLowerCase().replace(".bo4data", "").replace(".bo4",
-                                                "").replace(".bo3", "").replace(".bo2", ""),
-                                        fileInDir);
+                                customObjectFiles.put(key, fileInDir);
                             } else {
                                 if (OTG.getPluginConfig().spawnLog)
                                 {
@@ -449,19 +464,13 @@ public class CustomObjectCollection
                     }
                 }
             } else {
-                if (searchDir.getName().toLowerCase().endsWith(
-                        ".bo4data") || searchDir.getName().toLowerCase().endsWith(
-                                ".bo4") || searchDir.getName().toLowerCase().endsWith(
-                                        ".bo3") || searchDir.getName().toLowerCase().endsWith(".bo2"))
+                String lower = searchDir.getName().toLowerCase();
+                if (lower.endsWith(".bo4data") || lower.endsWith(".bo4") || lower.endsWith(".bo3") || lower.endsWith(".bo2"))
                 {
-                    if (searchDir.getName().toLowerCase().endsWith(".bo4data") || !customObjectFiles.containsKey(
-                            searchDir.getName().toLowerCase().replace(".bo4", "").replace(".bo3", "").replace(".bo2",
-                                    "")))
+                    String key = lower.replace(".bo4data", "").replace(".bo4", "").replace(".bo3", "").replace(".bo2", "");
+                    if (lower.endsWith(".bo4data") || !customObjectFiles.containsKey(key))
                     {
-                        customObjectFiles.put(
-                                searchDir.getName().toLowerCase().replace(".bo4data", "").replace(".bo4", "").replace(
-                                        ".bo3", "").replace(".bo2", ""),
-                                searchDir);
+                        customObjectFiles.put(key, searchDir);
                     } else {
                         if (OTG.getPluginConfig().spawnLog)
                         {

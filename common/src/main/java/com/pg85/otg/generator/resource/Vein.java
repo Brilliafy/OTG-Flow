@@ -69,7 +69,7 @@ class Vein
     private static void spawnOre(LocalWorld world, Random rand, int x, int y, int z, VeinGen gen, ChunkCoordinate chunkBeingPopulated)
     {
         int maxSize = gen.oreSize;
-        LocalMaterialData material = gen.material;
+        LocalMaterialData material = gen.material.parseForWorld(world);
         MaterialSet sourceBlocks = gen.sourceBlocks;
 
         float f = rand.nextFloat() * (float) Math.PI;

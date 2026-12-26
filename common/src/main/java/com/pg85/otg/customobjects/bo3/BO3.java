@@ -47,7 +47,7 @@ public class BO3 implements StructuredCustomObject
     private BO3Config settings;
     private final String name;
     private final File file;
-    private boolean isInvalidConfig;
+    private volatile boolean isInvalidConfig;
 
     /**
      * Creates a BO3 from a file.
@@ -156,7 +156,7 @@ public class BO3 implements StructuredCustomObject
         return true;
     }
 
-    private static MaterialSet replaceableFromSapling;
+    private static volatile MaterialSet replaceableFromSapling;
 
     private static boolean blocksFromSapling(LocalMaterialData material)
     {
@@ -257,6 +257,45 @@ public class BO3 implements StructuredCustomObject
         return trySpawnAt(null, world, random, rotation, x, offsetY, z, minY, maxY, baseY, chunkBeingPopulated, replaceBlocks);
     }
 
+    private volatile int[][] wfRotBounds;
+
+    private int[] getWfBounds(int rotationId)
+    {
+        int[][] cached = this.wfRotBounds;
+        if (cached != null)
+        {
+            return cached[rotationId];
+        }
+        int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE;
+        int minY = Integer.MAX_VALUE, maxY = Integer.MIN_VALUE;
+        int minZ = Integer.MAX_VALUE, maxZ = Integer.MIN_VALUE;
+        BO3BlockFunction[] baseBlocks = this.settings.getBlocks(0);
+        if (baseBlocks == null || baseBlocks.length == 0)
+        {
+            int[][] empty = new int[4][0];
+            this.wfRotBounds = empty;
+            return empty[rotationId];
+        }
+        for (int i = 0; i < baseBlocks.length; i++)
+        {
+            BO3BlockFunction b = baseBlocks[i];
+            int bx = b.x(), by = b.y(), bz = b.z();
+            if (bx < minX) minX = bx;
+            if (bx > maxX) maxX = bx;
+            if (by < minY) minY = by;
+            if (by > maxY) maxY = by;
+            if (bz < minZ) minZ = bz;
+            if (bz > maxZ) maxZ = bz;
+        }
+        int[][] out = new int[4][];
+        out[0] = new int[] { minX, maxX, minY, maxY, minZ, maxZ }; // NORTH (0)
+        out[1] = new int[] { minZ, maxZ, minY, maxY, -maxX, -minX }; // WEST (1)
+        out[2] = new int[] { -maxX, -minX, minY, maxY, -maxZ, -minZ }; // SOUTH (2)
+        out[3] = new int[] { -maxZ, -minZ, minY, maxY, minX, maxX }; // EAST (3)
+        this.wfRotBounds = out;
+        return out[rotationId];
+    }
+
     // Used for trees, customobjects and customstructures during population.
     public boolean trySpawnAt(CustomStructure structure, LocalWorld world, Random random, Rotation rotation, int x, int y, int z, int minY, int maxY, int baseY, ChunkCoordinate chunkBeingPopulated, boolean replaceBlocks)
     {
@@ -269,6 +308,24 @@ public class BO3 implements StructuredCustomObject
         if(y < minY || y > maxY)
         {
             return false;
+        }
+
+        // O(1) vertical & populated-area bounds reject BEFORE bo3Checks, allocations, or scanning 14k+ blocks.
+        int[] bounds = getWfBounds(rotation.getRotationId());
+        if (bounds.length == 6)
+        {
+            if (y + bounds[2] < PluginStandardValues.WORLD_DEPTH || y + bounds[3] >= PluginStandardValues.WORLD_HEIGHT)
+            {
+                return false;
+            }
+            if (chunkBeingPopulated != null)
+            {
+                if (!OTG.IsInAreaBeingPopulated(x + bounds[0], z + bounds[4], chunkBeingPopulated)
+                        || !OTG.IsInAreaBeingPopulated(x + bounds[1], z + bounds[5], chunkBeingPopulated))
+                {
+                    return false;
+                }
+            }
         }
 
         // Check for spawning
@@ -287,7 +344,10 @@ public class BO3 implements StructuredCustomObject
         boolean spawnAllBlocks = this.settings.outsideSourceBlock == OutsideSourceBlock.placeAnyway && this.settings.maxPercentageOutsideSourceBlock >= 100;
         int maxBlocksOutsideSourceBlock = (int) (this.settings.blockCount() * (this.settings.maxPercentageOutsideSourceBlock / 100.0));
 
-        List<BO3BlockFunction> blocksToSpawn = !spawnAllBlocks || rotation != Rotation.NORTH ? new ArrayList<>() : null;
+        // Two-pass zero-alloc rejection: avoid allocating ArrayList / rotating BO3BlockFunction
+        // objects until all bounds & maxPercentageOutsideSourceBlock checks pass (~97-99.98% of
+        // BasaltFormationRandom-large-1-water and CityDestructor01..05 calls fail in pass 1).
+        boolean needSpawnList = !spawnAllBlocks || rotation != Rotation.NORTH;
         LongSet chunks;
         Entry<CustomStructure, LongSet> structureInfo;
         if(structure != null)
@@ -300,23 +360,110 @@ public class BO3 implements StructuredCustomObject
             chunks = null;
             structureInfo = null;
         }
-        ObjectExtrusionHelper extrusionHelper = new ObjectExtrusionHelper(this.settings.extrudeMode, this.settings.extrudeThroughBlocks);
-
-        for(BO3BlockFunction block : this.settings.blocks(rotation))
+        ObjectExtrusionHelper extrusionHelper = this.settings.extrudeMode != BO3Settings.ExtrudeMode.None
+                ? new ObjectExtrusionHelper(this.settings.extrudeMode, this.settings.extrudeThroughBlocks)
+                : null;
+        BO3BlockFunction[] baseBlocks = this.settings.getBlocks(0);
+        int rotId = rotation.getRotationId();
+        int keptCount = 0;
+        boolean[] keepMask = null;
+        boolean checkOnlyFirst = (extrusionHelper == null && structure == null && needSpawnList);
+        if (checkOnlyFirst)
         {
-            if(y + block.y() < PluginStandardValues.WORLD_DEPTH || y + block.y() >= PluginStandardValues.WORLD_HEIGHT)
+            for (int i = 0; i < baseBlocks.length; i++)
+            {
+                BO3BlockFunction baseBlock = baseBlocks[i];
+                int bx = baseBlock.x();
+                int by = baseBlock.y();
+                int bz = baseBlock.z();
+                int rx, rz;
+                switch (rotId)
+                {
+                    case 0: rx = bx; rz = bz; break;
+                    case 1: rx = bz; rz = -bx; break;
+                    case 2: rx = -bx; rz = -bz; break;
+                    default: rx = -bz; rz = bx; break;
+                }
+                if(y + by < PluginStandardValues.WORLD_DEPTH || y + by >= PluginStandardValues.WORLD_HEIGHT)
+                {
+                    return false;
+                }
+                if(chunkBeingPopulated != null && !OTG.IsInAreaBeingPopulated(x + rx, z + rz, chunkBeingPopulated))
+                {
+                    return false;
+                }
+                boolean outsideSourceBlock = !spawnAllBlocks && !this.settings.sourceBlocks.contains(world.getMaterial(x + rx, y + by, z + rz, chunkBeingPopulated));
+                if(outsideSourceBlock && this.settings.maxPercentageOutsideSourceBlock < 100)
+                {
+                    if(--maxBlocksOutsideSourceBlock < 0)
+                    {
+                        return false;
+                    }
+                }
+                if(!outsideSourceBlock || this.settings.outsideSourceBlock == OutsideSourceBlock.placeAnyway)
+                {
+                    if (keepMask == null)
+                    {
+                        keepMask = new boolean[baseBlocks.length];
+                    }
+                    keepMask[i] = true;
+                    keptCount++;
+                }
+            }
+            if(!OTG.fireCanCustomObjectSpawnEvent(this, world, x, y, z))
             {
                 return false;
             }
-            if(chunkBeingPopulated != null && !OTG.IsInAreaBeingPopulated(x + block.x(), z + block.z(), chunkBeingPopulated))
+            if (keepMask != null && keptCount > 0)
+            {
+                for (int i = 0; i < baseBlocks.length; i++)
+                {
+                    if (!keepMask[i]) continue;
+                    BO3BlockFunction block = rotId == 0 ? baseBlocks[i] : baseBlocks[i].rotate(rotation);
+                    block.spawn(world, random, x + block.x(), y + block.y(), z + block.z(), chunkBeingPopulated, replaceBlocks);
+                }
+            }
+            handleBO3Functions(structureInfo, world, random, rotation, x, y, z, chunkBeingPopulated);
+            return true;
+        }
+
+        List<BO3BlockFunction> blocksToSpawn = null;
+        for (int i = 0; i < baseBlocks.length; i++)
+        {
+            BO3BlockFunction baseBlock = baseBlocks[i];
+            int bx = baseBlock.x();
+            int by = baseBlock.y();
+            int bz = baseBlock.z();
+            int rx, rz;
+            switch (rotId)
+            {
+                case 0: // NORTH
+                    rx = bx;
+                    rz = bz;
+                    break;
+                case 1: // WEST
+                    rx = bz;
+                    rz = -bx;
+                    break;
+                case 2: // SOUTH
+                    rx = -bx;
+                    rz = -bz;
+                    break;
+                default: // EAST (3)
+                    rx = -bz;
+                    rz = bx;
+                    break;
+            }
+            if(y + by < PluginStandardValues.WORLD_DEPTH || y + by >= PluginStandardValues.WORLD_HEIGHT)
+            {
+                return false;
+            }
+            if(chunkBeingPopulated != null && !OTG.IsInAreaBeingPopulated(x + rx, z + rz, chunkBeingPopulated))
             {
                 return false;
             }
 
-            boolean outsideSourceBlock = !spawnAllBlocks && !this.settings.sourceBlocks.contains(world.getMaterial(x + block.x(), y + block.y(), z + block.z(), chunkBeingPopulated));
-            // this.settings.maxPercentageOutsideSourceBlock < 100
-            // and
-            // !this.settings.sourceBlocks.contains(world.getMaterial(x + block.x(), y + block.y(), z + block.z(), chunkBeingPopulated))
+            boolean outsideSourceBlock = !spawnAllBlocks && !this.settings.sourceBlocks.contains(world.getMaterial(x + rx, y + by, z + rz, chunkBeingPopulated));
             if(outsideSourceBlock && this.settings.maxPercentageOutsideSourceBlock < 100)
             {
                 if(--maxBlocksOutsideSourceBlock < 0)
@@ -324,17 +471,25 @@ public class BO3 implements StructuredCustomObject
                     return false;
                 }
             }
-            // this.settings.outsideSourceBlock == OutsideSourceBlock.placeAnyway
-            // or
-            // this.settings.sourceBlocks.contains(world.getMaterial(x + block.x(), y + block.y(), z + block.z(), chunkBeingPopulated))
+            BO3BlockFunction rotatedForKeep = null;
             if(!outsideSourceBlock || this.settings.outsideSourceBlock == OutsideSourceBlock.placeAnyway)
             {
-                if(blocksToSpawn != null)
-                    blocksToSpawn.add(block);
+                if(needSpawnList)
+                {
+                    if(blocksToSpawn == null)
+                    {
+                        blocksToSpawn = new ArrayList<>(baseBlocks.length);
+                    }
+                    rotatedForKeep = rotId == 0 ? baseBlock : baseBlock.rotate(rotation);
+                    blocksToSpawn.add(rotatedForKeep);
+                }
                 if(chunks != null)
-                    chunks.add(ChunkCoordinate.packed((x + block.x()) >> 4, (z + block.z()) >> 4));
+                    chunks.add(ChunkCoordinate.packed((x + rx) >> 4, (z + rz) >> 4));
             }
-            extrusionHelper.addBlock(block);
+            if(extrusionHelper != null)
+            {
+                extrusionHelper.addBlock(rotatedForKeep != null ? rotatedForKeep : (rotId == 0 ? baseBlock : baseBlock.rotate(rotation)));
+            }
         }
 
         // Call event
@@ -346,12 +501,27 @@ public class BO3 implements StructuredCustomObject
 
         // Spawn
 
-        for(BO3BlockFunction block : blocksToSpawn == null ? Arrays.asList(this.settings.getBlocks()) : blocksToSpawn)
+        if(!needSpawnList)
         {
-            block.spawn(world, random, x + block.x(), y + block.y(), z + block.z(), chunkBeingPopulated, replaceBlocks);
+            for(int i = 0; i < baseBlocks.length; i++)
+            {
+                BO3BlockFunction block = baseBlocks[i];
+                block.spawn(world, random, x + block.x(), y + block.y(), z + block.z(), chunkBeingPopulated, replaceBlocks);
+            }
+        }
+        else if(blocksToSpawn != null)
+        {
+            for(int i = 0; i < blocksToSpawn.size(); i++)
+            {
+                BO3BlockFunction block = blocksToSpawn.get(i);
+                block.spawn(world, random, x + block.x(), y + block.y(), z + block.z(), chunkBeingPopulated, replaceBlocks);
+            }
         }
 
-        extrusionHelper.extrude(world, random, x, y, z, chunkBeingPopulated, replaceBlocks);
+        if(extrusionHelper != null)
+        {
+            extrusionHelper.extrude(world, random, x, y, z, chunkBeingPopulated, replaceBlocks);
+        }
         handleBO3Functions(structureInfo, world, random, rotation, x, y, z, chunkBeingPopulated);
 
         return true;

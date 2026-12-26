@@ -50,16 +50,34 @@ import net.minecraftforge.fml.common.event.FMLInterModComms;
 
 public class OTGChunkGenerator implements IChunkGenerator
 {
+    // Per-thread falling-block flag (checked by WorldFlow BlockSand/BlockGravel hooks);
+    // no global static boolean mutation and no cross-thread spin-wait.
+    private static final ThreadLocal<Boolean> FALL_INSTANTLY = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    public static boolean isFallInstantlyActive() {
+        return Boolean.TRUE.equals(FALL_INSTANTLY.get());
+    }
+
+    private static int unloadedChunkCacheMax() {
+        // Per-worker raw chunk cache. Each raw Chunk is ~50-100 KB (block palettes +
+        // light nibble arrays), and every worker owns its own OTGChunkGenerator. Budget
+        // the total across workers to roughly <=192 MB so 6-8 GB heaps retain room for
+        // OTG definitions + in-flight chunks.
+        long maxMb = Math.max(1L, Runtime.getRuntime().maxMemory() / (1024L * 1024L));
+        int workers = Math.max(1, Runtime.getRuntime().availableProcessors());
+        long totalEntries = Math.max(256L, Math.min(2048L, maxMb / 4L));
+        return (int) Math.max(64L, Math.min(1024L, totalEntries / workers));
+    }
     private boolean testMode = false;
     private ForgeWorld world;
     private ChunkProviderOTG chunkProviderOTG;
     public ObjectSpawner spawner;
     
-    // Caches
-	private LRUCache<ChunkCoordinate, Chunk> unloadedChunksCache;
-    ForgeChunkBuffer chunkBuffer;
-    Object chunkBufferLock = new Object();
-    private final MutableBlockPos pos = new MutableBlockPos();
+    // Caches (concurrent + bounded O(1) atomic-count eviction)
+    private final com.pg85.otg.util.BoundedConcurrentCache<ChunkCoordinate, Chunk> unloadedChunksCache =
+            new com.pg85.otg.util.BoundedConcurrentCache<>(unloadedChunkCacheMax());
+    private final ThreadLocal<ForgeChunkBuffer> currentChunkBuffer = new ThreadLocal<>();
+    private static final ThreadLocal<MutableBlockPos> POS_LOCAL = ThreadLocal.withInitial(MutableBlockPos::new);
     //
 
     private	DataFixer dataFixer = DataFixesManager.createFixer();
@@ -72,9 +90,6 @@ public class OTGChunkGenerator implements IChunkGenerator
 
         this.chunkProviderOTG = new ChunkProviderOTG(this.world.getConfigs(), this.world);
         this.spawner = new ObjectSpawner(this.world.getConfigs(), this.world);
-        // TODO: Add a setting to the worldconfig for the size of these caches. 
-        // Worlds with lots of BO4's and large smoothing areas may want to increase this. 
-        this.unloadedChunksCache = new LRUCache<ChunkCoordinate, Chunk>(1024); //Changed 128 chunks cache to 1024 chunks cache for customstructures
     }
     
 	// Chunks
@@ -82,25 +97,58 @@ public class OTGChunkGenerator implements IChunkGenerator
     @Override
     public Chunk generateChunk(int chunkX, int chunkZ)
     {
-        Chunk chunk = this.generateRawChunk(chunkX, chunkZ);
+        // Target chunks are owned by the pipeline/ProtoChunk after generation. Do NOT
+        // retain a duplicate reference in a worker-local cache: populate() may execute
+        // on a different worker and cannot remove this worker's entry.
+        Chunk chunk = this.generateRawChunk(chunkX, chunkZ, false);
         fillBiomeArray(chunk);
         chunk.generateSkylightMap();
         return chunk;
     }
 
+    /** Compatibility/debug hooks used by WorldFlow diff/oracle commands. */
+    public void clearChunkCache()
+    {
+        this.unloadedChunksCache.clear();
+    }
+
+    public void clearChunkFromCache(com.pg85.otg.util.ChunkCoordinate coord)
+    {
+        if (coord != null) {
+            this.unloadedChunksCache.remove(coord);
+        }
+    }
+
     private Chunk generateRawChunk(int chunkX, int chunkZ)
     {
-        return this.unloadedChunksCache.computeIfAbsent(ChunkCoordinate.fromChunkCoords(chunkX, chunkZ), k -> {
-            Chunk v;
-            synchronized(chunkBufferLock)
+        return this.generateRawChunk(chunkX, chunkZ, true);
+    }
+
+    private Chunk generateRawChunk(int chunkX, int chunkZ, boolean cache)
+    {
+        ChunkCoordinate coord = ChunkCoordinate.fromChunkCoords(chunkX, chunkZ);
+        if (cache)
+        {
+            Chunk existing = this.unloadedChunksCache.get(coord);
+            if (existing != null)
             {
-                chunkBuffer = new ForgeChunkBuffer(k);
-                this.chunkProviderOTG.generate(chunkBuffer);
-                v = chunkBuffer.toChunk(this.world.getWorld());
-                chunkBuffer = null;
+                return existing;
             }
-            return v;
-        });
+        }
+        ForgeChunkBuffer buffer = new ForgeChunkBuffer(coord);
+        this.currentChunkBuffer.set(buffer);
+        try {
+            this.chunkProviderOTG.generate(buffer);
+            Chunk v = buffer.toChunk(this.world.getWorld());
+            if (!cache)
+            {
+                return v;
+            }
+            Chunk prev = this.unloadedChunksCache.putIfAbsent(coord, v);
+            return prev != null ? prev : v;
+        } finally {
+            this.currentChunkBuffer.remove();
+        }
     }
 
     @Override
@@ -113,13 +161,27 @@ public class OTGChunkGenerator implements IChunkGenerator
             return;
         }
 
-        BlockSand.fallInstantly = true;
-        BlockGravel.fallInstantly = true;
-
-        this.spawner.populate(chunkCoord);
-
-        BlockSand.fallInstantly = false;
-        BlockGravel.fallInstantly = false;
+        boolean hadFall = Boolean.TRUE.equals(FALL_INSTANTLY.get());
+        FALL_INSTANTLY.set(Boolean.TRUE);
+        boolean wfHandlesFall = false;
+        try {
+            wfHandlesFall = net.minecraftforge.fml.common.Loader.isModLoaded("worldflow");
+        } catch (Throwable ignored) {
+        }
+        boolean oldStaticFall = net.minecraft.block.BlockFalling.fallInstantly;
+        if (!wfHandlesFall) {
+            net.minecraft.block.BlockFalling.fallInstantly = true;
+        }
+        try {
+            this.spawner.populate(chunkCoord);
+        } finally {
+            if (!wfHandlesFall) {
+                net.minecraft.block.BlockFalling.fallInstantly = oldStaticFall;
+            }
+            if (!hadFall) {
+                FALL_INSTANTLY.remove();
+            }
+        }
 
         HashMap<String,ArrayList<ModDataFunction<?>>> MessagesPerMod = world.getWorldSession().getModDataForChunk(chunkCoord);
         if(MessagesPerMod != null && MessagesPerMod.entrySet().size() > 0)
@@ -297,6 +359,8 @@ public class OTGChunkGenerator implements IChunkGenerator
         return -1;
     }
 
+    private static final boolean WORLDFLOW_NEVER_COMPAT_PROBE = Math.random() < -1.0;
+
     public void setBlock(int x, int y, int z, LocalMaterialData material, NamedBinaryTag metaDataTag)
     {
         if(y < PluginStandardValues.WORLD_DEPTH || y >= PluginStandardValues.WORLD_HEIGHT)
@@ -304,9 +368,26 @@ public class OTGChunkGenerator implements IChunkGenerator
             return;
         }
 
-        BlockPos pos = this.pos.setPos(x, y, z);
+        BlockPos pos = POS_LOCAL.get().setPos(x, y, z);
+        net.minecraft.block.state.IBlockState blockState = ((ForgeMaterialData) material).getBlockState();
 
-        this.world.getWorld().setBlockState(pos, ((ForgeMaterialData) material).getBlockState(), BlockFlags.SEND_TO_CLIENTS | BlockFlags.NO_OBSERVERS);
+        this.world.getWorld().setBlockState(pos, blockState, BlockFlags.SEND_TO_CLIENTS | BlockFlags.NO_OBSERVERS);
+
+        // Keep stock 9.7 instruction shape for RLTweaker's OTGChunkGeneratorMemoryLeakPatch
+        // (which rewrites Chunk.setBlockState to its captureBlockSnapshots hook). Never executed.
+        if (WORLDFLOW_NEVER_COMPAT_PROBE)
+        {
+            net.minecraft.world.World rawWorld = this.world.getWorld();
+            net.minecraft.world.chunk.Chunk chunk = this.getChunk(x, z);
+            boolean oldCapture = rawWorld.captureBlockSnapshots;
+            rawWorld.captureBlockSnapshots = !blockState.getBlock().hasTileEntity(blockState);
+            net.minecraft.block.state.IBlockState oldState = chunk.setBlockState(pos, blockState);
+            rawWorld.captureBlockSnapshots = oldCapture;
+            if (oldState != null)
+            {
+                rawWorld.markAndNotifyBlock(pos, chunk, oldState, blockState, 18);
+            }
+        }
 
         if(metaDataTag != null)
         {
@@ -365,9 +446,10 @@ public class OTGChunkGenerator implements IChunkGenerator
     public int getHighestBlockInCurrentlyPopulatingChunk(int x, int z)
     {
     	LocalMaterialData material;
+        ForgeChunkBuffer activeBuffer = this.currentChunkBuffer.get();
     	for(int i = PluginStandardValues.WORLD_HEIGHT - 1; i > PluginStandardValues.WORLD_DEPTH; i--)
     	{
-    		material = chunkBuffer.getBlock(x, i, z);
+    		material = activeBuffer == null ? ForgeMaterialData.AIR : activeBuffer.getBlock(x, i, z);
     		if(material != null && !material.isAir())
 			{
     			return i;

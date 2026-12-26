@@ -40,7 +40,7 @@ public class CactusGen extends Resource
     	
         int y = RandomHelper.numberInRange(rand, minAltitude, maxAltitude);
         
-        material = material.parseForWorld(world);
+        LocalMaterialData effectiveMaterial = this.material.parseForWorld(world);
         sourceBlocks.parseForWorld(world);
         LocalMaterialData worldMaterial;
         int cactusX;
@@ -95,7 +95,7 @@ public class CactusGen extends Resource
             int cactusHeight = 1 + rand.nextInt(rand.nextInt(3) + 1);
             for (int dY = 0; dY < cactusHeight; dY++)
             {
-                world.setBlock(cactusX, cactusBaseY + dY, cactusZ, material, null, chunkBeingPopulated, false);
+                world.setBlock(cactusX, cactusBaseY + dY, cactusZ, effectiveMaterial, null, chunkBeingPopulated, false);
             }
         }
     }

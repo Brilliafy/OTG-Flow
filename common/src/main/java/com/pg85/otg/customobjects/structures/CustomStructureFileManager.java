@@ -257,6 +257,50 @@ public class CustomStructureFileManager
         return output.values().stream().collect(Collectors.toMap(Entry::getKey, Entry::getValue));
     }
 
+    /**
+     * Stock OTG 9.7 API compatibility: FermiumMixins @Overwrites this method.
+     * Current OTG-Flow loading uses DataUtil-based parsing below, so this method
+     * is only required to exist with the exact stock descriptor.
+     */
+    @SuppressWarnings("unchecked")
+    private static void mergeRegionData(LocalWorld world, HashMap<CustomStructure, ArrayList<ChunkCoordinate>> result, HashMap<CustomStructure, ArrayList<ChunkCoordinate>> output)
+    {
+        block0:
+        for(Map.Entry<CustomStructure, ArrayList<ChunkCoordinate>> entryResult : result.entrySet())
+        {
+            if(output.containsKey(entryResult.getKey()))
+            {
+                for(Map.Entry<CustomStructure, ArrayList<ChunkCoordinate>> entryOutput : new HashSet<Map.Entry<CustomStructure, ArrayList<ChunkCoordinate>>>(output.entrySet()))
+                {
+                    ArrayList<ChunkCoordinate> coords;
+                    if(!entryResult.getKey().equals(entryOutput.getKey()))
+                    {
+                        continue;
+                    }
+                    if(entryResult.getKey() instanceof CustomStructurePlaceHolder)
+                    {
+                        ((CustomStructurePlaceHolder)entryResult.getKey()).mergeWithCustomStructure(world, (BO4CustomStructure)entryOutput.getKey());
+                        coords = entryOutput.getValue();
+                        coords.addAll(entryResult.getValue());
+                        continue block0;
+                    }
+                    if(!(entryOutput.getKey() instanceof CustomStructurePlaceHolder))
+                    {
+                        continue block0;
+                    }
+                    ((CustomStructurePlaceHolder)entryOutput.getKey()).mergeWithCustomStructure(world, (BO4CustomStructure)entryResult.getKey());
+                    coords = entryResult.getValue();
+                    coords.addAll(entryOutput.getValue());
+                    output.remove(entryResult.getKey());
+                    output.put(entryResult.getKey(), entryResult.getValue());
+                    continue block0;
+                }
+                continue;
+            }
+            output.put(entryResult.getKey(), entryResult.getValue());
+        }
+    }
+
     // TODO: Since we're using regions now, can use byte/short for internal coords instead of int.
     // TODO: Dev versions of v9 used region size 100, not 250, this may cause problems.
     private static Map<String, Map<CustomStructure, List<ChunkCoordinate>>> parseStructuresFileFromStream(DataInputStream in, ChunkCoordinate regionCoord, LocalWorld world) throws IOException

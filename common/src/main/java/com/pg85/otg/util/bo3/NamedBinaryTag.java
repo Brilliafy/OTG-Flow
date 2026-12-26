@@ -380,7 +380,7 @@ public class NamedBinaryTag
 
     public static NamedBinaryTag readFrom(Path file) throws IOException, InvalidConfigException
     {
-        try(DataInputStream in = new DataInputStream(new BufferedInputStream(CompressionUtils.newGZIPInputStream(file))))
+        try(DataInputStream in = new DataInputStream(new BufferedInputStream(CompressionUtils.newGZIPInputStream(file), 65536)))
         {
             return readFrom(in);
         }

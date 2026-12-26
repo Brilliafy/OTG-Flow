@@ -19,7 +19,7 @@ public abstract class LocalMaterialData
     protected static final String BLANK_NAME = "BLANK";
     protected final DefaultMaterial defaultMaterial;
     protected final int blockId;
-    private BlockContainer blockContainer;
+    private volatile BlockContainer blockContainer;
 
     public LocalMaterialData(int blockId)
     {

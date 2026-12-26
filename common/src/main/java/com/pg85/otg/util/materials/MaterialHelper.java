@@ -4,14 +4,16 @@ import com.pg85.otg.OTG;
 import com.pg85.otg.OTGEngine;
 import com.pg85.otg.common.LocalMaterialData;
 import com.pg85.otg.exception.InvalidConfigException;
-import com.pg85.otg.util.LRUCache;
 import com.pg85.otg.util.minecraft.defaults.DefaultMaterial;
 
 //TODO: Clean up and optimise ForgeMaterialData/BukkitMaterialData/LocalMaterialData/MaterialHelper/OTGEngine.readMaterial
 public class MaterialHelper
 {
 	// Materials are stored in a cache for fast parsing from config (txt) files, each material should exist only once.
-    private static LRUCache<String, LocalMaterialData> CachedMaterials = new LRUCache<String, LocalMaterialData>(4096); // TODO: This is probably too large, makes lookups slow.
+    private static final java.util.concurrent.ConcurrentHashMap<String, LocalMaterialData> CachedMaterials =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Set<String> InvalidMaterials =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
     
     public static final LocalMaterialData AIR = MaterialHelper.toLocalMaterialData(DefaultMaterial.AIR, 0);
     public static final LocalMaterialData SANDSTONE = MaterialHelper.toLocalMaterialData(DefaultMaterial.SANDSTONE, 0);
@@ -52,7 +54,7 @@ public class MaterialHelper
     	{
     		return material;
     	}
-    	else if(CachedMaterials.containsKey(name))
+    	else if(InvalidMaterials.contains(name))
     	{
     		throw new InvalidConfigException("Cannot read block: " + name);
     	}
@@ -89,7 +91,19 @@ public class MaterialHelper
     		String breakpoint = "";
     	}
 
-		CachedMaterials.put(originalName, material);
+		if(material == null)
+		{
+			if(InvalidMaterials.size() < 4096)
+			{
+				InvalidMaterials.add(originalName);
+			}
+		} else {
+			if(CachedMaterials.size() >= 4096)
+			{
+				CachedMaterials.clear();
+			}
+			CachedMaterials.putIfAbsent(originalName, material);
+		}
 
         return material;
     }

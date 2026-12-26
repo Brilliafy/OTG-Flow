@@ -5,15 +5,13 @@ import com.pg85.otg.common.LocalWorld;
 import com.pg85.otg.util.bo3.Rotation;
 import com.pg85.otg.util.minecraft.defaults.DefaultMaterial;
 
-import it.unimi.dsi.fastutil.objects.Object2ReferenceMap;
-import it.unimi.dsi.fastutil.objects.Object2ReferenceOpenHashMap;
 import net.minecraft.block.Block;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.init.Blocks;
 
 class UnknownMaterialData extends ForgeMaterialData
 {
-    private static final Object2ReferenceMap<String, UnknownMaterialData> INSTANCES = new Object2ReferenceOpenHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, UnknownMaterialData> INSTANCES = new java.util.concurrent.ConcurrentHashMap<>();
     private final String raw;
     private LocalMaterialData replacement;
 
@@ -37,17 +35,8 @@ class UnknownMaterialData extends ForgeMaterialData
     @Override
     public LocalMaterialData parseForWorld(LocalWorld world)
     {
-        LocalMaterialData result;
-        if((result = this.replacement) == null)
-        {
-            result = world.getConfigs().getWorldConfig().parseFallback(this.raw);
-            if(result == null)
-            {
-                result = this;
-            }
-            this.replacement = result;
-        }
-        return result;
+        LocalMaterialData result = world.getConfigs().getWorldConfig().parseFallback(this.raw);
+        return result == null ? this : result;
     }
 
     @Override

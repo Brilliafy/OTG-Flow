@@ -19,7 +19,7 @@ import com.pg85.otg.util.ChunkCoordinate;
 public abstract class Resource extends ConfigFunction<BiomeConfig> implements Comparable<Resource>
 {
     protected int frequency;
-    protected LocalMaterialData material;
+    protected volatile LocalMaterialData material;
     protected double rarity;
 
     Resource(BiomeConfig biomeConfig) throws InvalidConfigException

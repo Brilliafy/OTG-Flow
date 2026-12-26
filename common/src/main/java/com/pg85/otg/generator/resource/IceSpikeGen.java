@@ -103,7 +103,7 @@ public class IceSpikeGen extends Resource
             y--;
         }
         
-        material = material.parseForWorld(world);
+        LocalMaterialData effectiveMaterial = this.material.parseForWorld(world);
         sourceBlocks.parseForWorld(world);
         
         if ((worldMaterial = world.getMaterial(x, y, z, chunkBeingPopulated)) == null || !this.sourceBlocks.contains(worldMaterial))
@@ -128,7 +128,7 @@ public class IceSpikeGen extends Resource
                     	worldMaterial = world.getMaterial(actualX, deltaY, actualZ, chunkBeingPopulated);
                         if (worldMaterial != null && this.sourceBlocks.contains(worldMaterial))
                         {
-                            world.setBlock(actualX, deltaY, actualZ, this.material, null, chunkBeingPopulated, true);
+                            world.setBlock(actualX, deltaY, actualZ, effectiveMaterial, null, chunkBeingPopulated, true);
                         }
                     }
                 }
@@ -146,7 +146,7 @@ public class IceSpikeGen extends Resource
             --y;
         }
         
-        material = material.parseForWorld(world);
+        LocalMaterialData effectiveMaterial = this.material.parseForWorld(world);
         sourceBlocks.parseForWorld(world);
 
         if ((worldMaterial = world.getMaterial(x, y, z, chunkBeingPopulated)) == null || !sourceBlocks.contains(worldMaterial))
@@ -189,7 +189,7 @@ public class IceSpikeGen extends Resource
                     		(worldMaterial = world.getMaterial(x + var11, y + var8, z + var13, chunkBeingPopulated)) != null && 
                     		(worldMaterial.isAir() || sourceBlocks.contains(worldMaterial)))
                         {
-                            world.setBlock(x + var11, y + var8, z + var13, this.material, null, chunkBeingPopulated, true);
+                            world.setBlock(x + var11, y + var8, z + var13, effectiveMaterial, null, chunkBeingPopulated, true);
                         }
 
                         if (var8 != 0 && var10 > 1)
@@ -198,7 +198,7 @@ public class IceSpikeGen extends Resource
                         		(worldMaterial = world.getMaterial(x + var11, y - var8, z + var13, chunkBeingPopulated)) != null && 
                         		(worldMaterial.isAir() || sourceBlocks.contains(worldMaterial)))
                             {
-                                world.setBlock(x + var11, y - var8, z + var13, this.material, null, chunkBeingPopulated, true);
+                                world.setBlock(x + var11, y - var8, z + var13, effectiveMaterial, null, chunkBeingPopulated, true);
                             }                        	
                         }
                     }
@@ -240,11 +240,11 @@ public class IceSpikeGen extends Resource
         					(
     							worldMaterial.isAir() || 
     							sourceBlocks.contains(worldMaterial) || 
-    							this.material.matches(worldMaterial)
+    							effectiveMaterial.matches(worldMaterial)
 							)
             			)
                     	{
-                            world.setBlock(x + var16, var11, z + var10, this.material, null, chunkBeingPopulated, true);
+                            world.setBlock(x + var16, var11, z + var10, effectiveMaterial, null, chunkBeingPopulated, true);
                             --var11;
                             --var17;
 

@@ -26,6 +26,36 @@ public class BO4BranchFunction extends BranchFunction<BO4Config>
     ArrayList<BO4BranchNode> branchesOTGPlus;
     String branchGroup = "";
     boolean isRequiredBranch = false;
+
+    /** Warms branch BO4 files into the global object cache outside any plot lock. */
+    public void prewarmBranches(com.pg85.otg.common.LocalWorld world, int maxDepth, java.util.Set<String> visited, int[] budget) {
+        if (world == null || maxDepth <= 0 || this.branchesOTGPlus == null || budget[0] <= 0) {
+            return;
+        }
+        for (BO4BranchNode node : this.branchesOTGPlus) {
+            if (budget[0] <= 0) {
+                return;
+            }
+            if (node == null || node.customObjectName == null || !visited.add(node.customObjectName)) {
+                continue;
+            }
+            budget[0]--;
+            try {
+                com.pg85.otg.customobjects.structures.StructuredCustomObject obj = node.getCustomObject(false, world);
+                if (obj instanceof com.pg85.otg.customobjects.bo4.BO4 && maxDepth > 1) {
+                    com.pg85.otg.customobjects.structures.Branch[] sub = ((com.pg85.otg.customobjects.bo4.BO4) obj).getBranches();
+                    if (sub != null) {
+                        for (com.pg85.otg.customobjects.structures.Branch b : sub) {
+                            if (b instanceof BO4BranchFunction) {
+                                ((BO4BranchFunction) b).prewarmBranches(world, maxDepth - 1, visited, budget);
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
    
     public BO4BranchFunction rotate(Rotation rotation)
     {

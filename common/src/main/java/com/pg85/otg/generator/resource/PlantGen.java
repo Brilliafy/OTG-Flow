@@ -101,11 +101,12 @@ public class PlantGen extends Resource
             k = y + rand.nextInt(4) - rand.nextInt(4);
             m = z + rand.nextInt(8) - rand.nextInt(8);
             worldMaterial = world.getMaterial(j, k , m, chunkBeingPopulated);
+            if (worldMaterial == null || !worldMaterial.isAir())
+            {
+                continue;
+            }
             worldMaterialBelow = world.getMaterial(j, k - 1, m, chunkBeingPopulated);
-            if (
-        		(worldMaterial == null || !worldMaterial.isAir()) ||
-        		(worldMaterialBelow == null || !sourceBlocks.contains(worldMaterialBelow))
-    		)
+            if (worldMaterialBelow == null || !sourceBlocks.contains(worldMaterialBelow))
             {
                 continue;
             }
