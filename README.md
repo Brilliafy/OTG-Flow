@@ -1,3 +1,16 @@
+> [!WARNING]
+> ### HARD MUTUAL DEPENDENCY, EXCLUSIVE TARGET & EXPERIMENTAL DISCLAIMER
+> **Project status: indefinite hiatus** (no longer actively maintained, though all previously reported chunk/dimension corruption issues are resolved and performance is solid).
+>
+> **All three Flow mods MUST be installed together — removing any one prevents startup.**
+> - **[OTG-Flow](https://github.com/Brilliafy/OTG-Flow)** (`openterraingenerator`) **REQUIRES** both **[WorldFlow](https://github.com/Brilliafy/WorldFlow)** (`worldflow`) and **[ChunkFlow](https://github.com/Brilliafy/ChunkFlow)** (`chunkflow`).
+> - **[WorldFlow](https://github.com/Brilliafy/WorldFlow)** and **[ChunkFlow](https://github.com/Brilliafy/ChunkFlow)** both **REQUIRE** **OTG-Flow** (stock `OpenTerrainGenerator 9.7` is rejected at startup) and each other.
+> - **Enforced in JAR:** Forge loads them in an acyclic DAG (`openterraingenerator` -> `chunkflow` -> `worldflow`) via `required-after` declarations, and runtime `FMLPreInitializationEvent` checks throw `MissingModsException` / fatal errors if any companion mod is missing or if stock OTG is installed.
+>
+> **Made EXCLUSIVELY for `RLCraft Dregora v1.2.0-beta-3.1`.** Do not expect compatibility with other modpacks, stock RLCraft, or other Dregora versions where mod ABI/versions differ.
+>
+> **ALWAYS BACK UP YOUR WORLDS before installing or updating.** Tested across **Overworld, Nether, The End, Lost Cities, The Aether, and The Underneath**, but still **should be considered experimental**.
+
 <div align="center">
 
 # OpenTerrainGenerator: Flow Edition (`OTG-Flow`)
@@ -75,15 +88,59 @@ Real-world profiling on the full **DregoraRL** pack running Cleanroom, `WorldFlo
 
 Earlier cold radius-32 (4,225 chunks) controlled benchmarks on Forge `14.23.5.2864` (i5-1145G7 4C/8T) reached **140.0 chunks/s** on the default OTG preset (vs 119.3 chunks/s stock OTG and 107.4 chunks/s vanilla no-mods), and **80.3 chunks/s** on DregoraRL with the full Flow trinity (vs stock OTG deadlocking/crashing under parallel load).
 
+## Suite-Wide Injected Mods & Optimizations
+
+Across the required three-mod suite (**OTG-Flow** + **WorldFlow** + **ChunkFlow**), **30 Mixin configs totaling 148 mixin classes** (99 SRG refmap entries, 83 OTG-Flow ABI refs) patch and optimize every heavy worldgen, lighting, and chunk-I/O mod in `RLCraft Dregora v1.2.0-beta-3.1`:
+
+| Mod / Target | Mixin Config / Module | What We Optimize |
+| :--- | :--- | :--- |
+| **OpenTerrainGenerator (`OTG-Flow`) & DregoraRL** | Core fork + `mixins.worldflow.otg.json` | Thread-confined biome layers & `FifoMap`, 1024-stripe `32x32` BO4 plotter locks, prewarming outside locks, `v9.10` `LayerBiome` & BO4 persistence fixes, `ForgeWorldHeightMixin`, `BiomePrefetcher`, `BO4PlanLookahead`, lock-free `ObjectSpawner` save gate |
+| **Vanilla Chunk I/O & Region Storage (`ChunkFlow`)** | `ChunkFlow` (`chunkflow`) | Removes Forge's 1-thread `ChunkIOExecutor` clamp, lock-free positional `RegionFile` reads, pooled `BEST_SPEED` zlib & `PAYLOAD_SCRATCH`/`SECTOR_WRITE_BUF`, batched 8 KiB header flushes, async detached NBT saves, directional send ordering |
+| **Vanilla Worldgen / Lighting / Tick (`WorldFlow`)** | `mixins.worldflow.json` | Deterministic `FEATURES_DONE -> 3x3 Barrier -> LIGHT -> FULL` pipeline, `SpawnBurstCoordinator` radial spawn-burst (`ring 0..R`), priority-ordered `lightLane`/`baseLane` with `LongAdder` counters, per-dimension deferred lock queues, `FlatLightPropagator`, `LightDeltaBuffer`, `AsyncChunkPacketBuilder` (off-thread `SPacketChunkData`), global packet budget, `CascadeBlockBuffer`, `DeadlockAndStallDetector`, ZGC-aware `MemoryBudget` |
+| **BetterNether** | `mixins.worldflow.betternether.json` | 16,384-slot stamp-invalidated biome cache, RYOW `2x2` `ExtendedBlockStorage` stencil (~150k-250k fewer `BlockPos` allocs/chunk), `CityStructureManager` precomputed `noiseX` LUT (~100x-150x fewer Worley evals), `PermutationTable` `double[512]` LUT, squared-distance Worley early exits, `BigStructure` leak fix & Y-band skip |
+| **DynamicTrees (+ BOP / DefiledLands / Quark / Aether / Traverse)** | `mixins.worldflow.dynamictrees.json` | Immutable `PoissonDiscChunkSet` cache (up to 8x fewer duplicate solves), thread-local `BlockBranch.destroyMode`, thickness-upgrade priority + cross-chunk skeleton/rooty-dirt fixes, zero-alloc `SimpleBitmap`, `MutableBlockPos` reuse |
+| **BetterCaves** | `mixins.worldflow.bettercaves.json` | Fixes `WaterRegionController` shared-`Random` race (`ThreadLocal<Random>`), flat `double[]` cube buffers, removes 256/chunk `HashMap` threshold allocs, cached OCEAN checks, lazy `NoiseThreader` fallback |
+| **BetterMineshafts** | `mixins.worldflow.bettermineshafts.json` | `O(1)` cached biome-to-variant and OCEAN/BEACH tables, FermiumMixins-safe `BiomeDictionary.hasType` redirect, `MutableBlockPos` & cached `IBlockState` constants, upstream `addVines` bugfix |
+| **YungsLaw** | `mixins.worldflow.yungslaw.json` | 3-pass separable `O(N)` sliding-window dilation replacing `O(r^3)` loops, `ReferenceOpenHashSet` block checks with `Blocks.AIR` short-circuit, thread-local buffers |
+| **Lost Cities** | `mixins.worldflow.lostcities.json` | `ConcurrentHashMap` caches (`BuildingInfo`, `BiomeInfo`, `CitySphere`, `Highway`, `Railway`, `City`, `WorldTypeTools`), bounded LRU primer/heightmap caches (512 / 2,048) |
+| **The Aether (`aether_legacy`)** | `mixins.worldflow.aether.json` | Thread-isolated `ChunkProviderAether`, worker entity-spawn staging (fixes `loadedEntityList` CME), `MapGenQuicksoil` hoisted `topBlock` check, foliage/grass concurrency guards |
+| **VerticallyStackedDimensions (`dimstack`)** | `mixins.worldflow.dimstack.json` | `ThreadLocal<ChunkPrimer>` in `TransitionGen`, per-thread `NoiseField` maps, `NetherTop` isolation, `PortalGen` 16-entry `IBlockState` LUT |
+| **Quark** | `mixins.worldflow.quark.json` | Integer sphere bounds clipping before RYOW `2x2` `ExtendedBlockStorage` reads across stone variants, `MutableBlockPos` scans, `ThreadLocal<Random>` in multi-chunk generator |
+| **Recurrent Complex** | `mixins.worldflow.reccomplex.json` + `compat` | `MazePool` isolation, `RCWorldgenMonitor` hooks, `RCSavedDataMixin` replacing `O(entries * chunks)` `removeIf` scans with `O(entryChunks)` rasterized removals |
+| **RLTweaker** | `mixins.worldflow.rltweaker.json` | Inlined `dx*dx + dz*dz` in `RCHandlerMixin` replacing reflective `distanceSq` and `double[2]` allocs |
+| **Doomlike Dungeons** | `mixins.worldflow.doomlike.json` | Hoisted dimension/spawn checks outside ~169-chunk neighbor scan, inline 48-bit LCG replacing `new Random()`, lazy `dungeonLocs`, empty chunk skip |
+| **Roguelike Dungeons (Fnar)** | `mixins.worldflow.json` (`compat`) | Fast `WorldEditor1_12.setBlock`, `FastRectSolidIterator`, deterministic `Math.random()` routing across 5 conditional mixins, TileEntity loot preservation |
+| **BattleTowers** | `mixins.worldflow.battletowers.json` | Per-world `ReentrantLock` replacing reflective `wait(10L)`, biome/class caches, `ExtendedBlockStorage` surface scans, overflow-safe `long distSq` reject |
+| **Ice and Fire** | `mixins.worldflow.iceandfire.json` | Cached `WorldGenMinable[4]` arrays and `STONE` `BlockMatcher`, `ExtendedBlockStorage` `getNetherHeight()`, thread-safe `MyrmexWorldData` |
+| **Lycanites Mobs** | `mixins.worldflow.lycanites.json` | `O(1)` amortized `16x16`-chunk spatial bucket index replacing `O(D)` full-map dungeon scans, fluid guards, spawn supersede protection |
+| **Biomes O' Plenty** | `mixins.worldflow.json` (`compat`) | Missing-variant guards on `BlockBOPGrass` and `BlockBOPPlant` for safe parallel execution |
+| **CoralReef** | `mixins.worldflow.coralreef.json` | `ThreadLocal<double[]>` noise isolation, cached biome names, disallowed-biome skip (RNG-identical), `2x2` `ExtendedBlockStorage` scans |
+| **IllagersPlus** | `mixins.worldflow.illagers.json` | Per-chunk dimension/flat-world/biome-class early exits, `ExtendedBlockStorage` height scan |
+| **Arachnid** | `mixins.worldflow.arachnid.json` | Reused `MutableBlockPos` across 3D scans, `carveDisc`, `touchesWall`, and surface checks |
+| **NuclearCraft** | `mixins.worldflow.nc.json` | Zero-alloc primitive `int[]` scan in `OreGeneratorMixin`, thread-safe `RadiationHelperMixin` |
+| **Charm** | `mixins.worldflow.charm.json` | Secondary `dim -> villageSeed -> Set<ChunkPos>` index turning `O(allVillageChunks)` scans into `O(villageSize)` |
+| **SnowRealMagic** | `mixins.worldflow.snow.json` | Skips non-skylight dimensions (Nether/End) and warm chunks, RYOW `2x2` `ExtendedBlockStorage` cache, temp-before-light short-circuit |
+| **SRParasites** | `mixins.worldflow.srp.json` | Reuses `worldServerIn.rand`, `getHeightValue(lx, lz)`, filters before `ChunkPos` alloc, primitive `int[]` mirrors in `SRPWorldData`, fixes `removeNode` skip bug |
+| **SereneSeasons** | `mixins.worldflow.sereneseasons.json` | Hoisted melt chance, `MutableBlockPos` reuse, SRG-mapped `WorldLcgAccessor` & `BlockIceInvoker` |
+| **Alfheim** | `mixins.worldflow.alfheim.json` | Per-thread `AlfheimThreadLocalLight`, `5x5` `WorldChunkSlice` from `ProtoChunk`, non-center writes routed to `LightDeltaBuffer`, skips redundant packet light flush |
+| **NoiseThreader** | `mixins.worldflow.noisethreader.json` | `NoiseThreaderGuard` and handler mixins preventing duplicate threading conflicts |
+| **UniversalTweaks** | `mixins.worldflow.universaltweaks.json` | `UTTidyChunkMixin` publish-time compatibility guard |
+| **FancyMenu (Client)** | `mixins.worldflow.fancymenu.json` | Fixes title-screen file-descriptor leak (`EMFILE` / `SIGABRT exitcode 6`) under ZGC by closing `IResource` & `ImageIO` streams |
+
+Latest verification: `model_check.py` passes **79 / 79** checks (including radial spawn-burst monotonicity, priority-ordered worker lanes, per-dim deferred lock isolation, and `parkedFeaturesDoneSet`/`publishableSet` parity), and `verify_mixins.py` passes **148 mixin classes across 30 configs** (99 SRG refmap entries, 83 OTG-Flow ABI refs).
+
 ## Compatibility and Supported Presets
 
-OTG-Flow preserves the `openterraingenerator` mod ID and produces identical terrain, biome placement, and structure RNG for **Dregora**, **DregoraRL**, **Biome Bundle**, **Biome Bundle O' Plenty**, and custom BO2/BO3/BO4 presets. It works alongside **Just Enough IDs (JEID)**, **FermiumMixins** (`1.0.10` and `1.0.15`), **Cleanroom**, and **Minecraft Forge 14.23.5.2860+**.
+OTG-Flow is built **EXCLUSIVELY for `RLCraft Dregora v1.2.0-beta-3.1`** (Cleanroom / Forge `14.23.5.2864+`, Java 8-25). While it preserves the `openterraingenerator` mod ID and deterministic RNG math, other packs or versions are untested and unsupported.
 
-Previous Nether, End, Overworld, Aether, Underneath, and Lost Cities generation corruption issues reported during early parallel development have been fully resolved through the paired `WorldFlow` and `OTG-Flow` fixes.
+Previous Nether, End, Overworld, Aether, Underneath, and Lost Cities generation corruption issues reported during early parallel development have been fully resolved through the paired `WorldFlow`, `ChunkFlow`, and `OTG-Flow` fixes.
 
 ## Installation
 
-Install Minecraft 1.12.2 with Cleanroom (recommended) or Forge `14.23.5.2860+`, plus MixinBooter (`10.2+`, `11.8+` on plain Forge) or Cleanroom's built-in Mixin support. Remove any older `OpenTerrainGenerator-*.jar` from `mods/`, drop in `OTG-Flow-1.12.2-v9.7.1V.jar`, and pair it with [WorldFlow](https://github.com/Brilliafy/WorldFlow) and [ChunkFlow](https://github.com/Brilliafy/ChunkFlow) to unlock the full multi-threaded pipeline.
+Install Minecraft 1.12.2 with Cleanroom (recommended) or Forge `14.23.5.2864+`, plus MixinBooter (`10.2+`, `11.8+` on plain Forge). Remove any older `OpenTerrainGenerator-*.jar` from `mods/` and install **all three required jars together**:
+- `OTG-Flow-1.12.2-v9.7.1V.jar`
+- `worldflow-1.0.3.jar` ([WorldFlow](https://github.com/Brilliafy/WorldFlow))
+- `chunkflow-1.0.1.jar` ([ChunkFlow](https://github.com/Brilliafy/ChunkFlow))
 
 ## Building from Source
 

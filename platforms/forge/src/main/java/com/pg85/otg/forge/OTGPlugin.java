@@ -36,7 +36,13 @@ import net.minecraftforge.fml.common.SidedProxy;
 import net.minecraftforge.fml.common.event.FMLFingerprintViolationEvent;
 import net.minecraftforge.fml.common.event.FMLInitializationEvent;
 import net.minecraftforge.fml.common.event.FMLPostInitializationEvent;
+import net.minecraftforge.fml.common.Loader;
+import net.minecraftforge.fml.common.MissingModsException;
 import net.minecraftforge.fml.common.event.FMLPreInitializationEvent;
+import net.minecraftforge.fml.common.versioning.ArtifactVersion;
+import net.minecraftforge.fml.common.versioning.DefaultArtifactVersion;
+import java.util.HashSet;
+import java.util.Set;
 import net.minecraftforge.fml.common.event.FMLServerAboutToStartEvent;
 import net.minecraftforge.fml.common.event.FMLServerStartingEvent;
 import net.minecraftforge.fml.common.network.FMLEventChannel;
@@ -160,6 +166,21 @@ public class OTGPlugin
     @EventHandler
     public void preInit(FMLPreInitializationEvent e)
     {
+        // Companion check: OTG-Flow requires both WorldFlow and ChunkFlow (checked at runtime
+        // rather than via circular required-after so Forge's topological sort stays acyclic).
+        Set<ArtifactVersion> missing = new HashSet<ArtifactVersion>();
+        if (!Loader.isModLoaded("worldflow"))
+        {
+            missing.add(new DefaultArtifactVersion("worldflow", true));
+        }
+        if (!Loader.isModLoaded("chunkflow"))
+        {
+            missing.add(new DefaultArtifactVersion("chunkflow", true));
+        }
+        if (!missing.isEmpty())
+        {
+            throw new MissingModsException(missing, "openterraingenerator", "OpenTerrainGenerator: Flow Edition");
+        }
         Proxy.preInit(e);
     }
 

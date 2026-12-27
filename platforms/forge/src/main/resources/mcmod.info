@@ -2,7 +2,7 @@
 	"modid": "openterraingenerator",
 	"name": "OpenTerrainGenerator: Flow Edition",
 	"url": "https://github.com/PG85/OpenTerrainGenerator",
-	"description": "Team OTG & Flow Project: PG85, Meldexun, NLBlackEagle, Brilliafy, and contributors. OpenTerrainGenerator: Flow Edition (OTG-Flow) provides thread-confined, highly optimized world generation with zero cascade deadlocks, designed for multi-threaded generation with WorldFlow and ChunkFlow.",
+	"description": "Team OTG & Flow Project: PG85, Meldexun, NLBlackEagle, Brilliafy, and contributors. OpenTerrainGenerator: Flow Edition (OTG-Flow) is built exclusively for RLCraft Dregora v1.2.0-beta-3.1 and REQUIRES both WorldFlow and ChunkFlow.",
 	"version": "${version}",
 	"credits" : "Team OTG",
 	"authorList": [ "PeeGee85", "Authvin", "SuperCoder79", "Josh/Coll1234567", "RutgerKok", "TimeThor", "Khorn/Wickth", "Olof Cayorion Larsson"],
