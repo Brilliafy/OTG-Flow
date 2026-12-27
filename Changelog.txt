@@ -1,3 +1,8 @@
+OTG-Flow v9.7.2V (2026-12-27) - Final Hiatus Release & Version Bump:
+- Bumped version from v9.7.1V to v9.7.2V (OTG-Flow-1.12.2-v9.7.2V.jar) and updated companion jar references to worldflow-1.0.4.jar and chunkflow-1.0.2.jar to avoid conflicts with prior releases.
+- Enforced mutual hard dependencies in FMLPreInitializationEvent (MissingModsException when worldflow or chunkflow is missing).
+- Restored full pretty curseforge.md layout and updated README.md and COMPILING.md with indefinite hiatus status, exclusive RLCraft Dregora v1.2.0-beta-3.1 target, backup/experimental disclaimer, full 30-config/148-mixin matrix, and Pass 5 wins.
+
 0.9 features:
 - Updated to 1.8.1 Minecraft.
 - Split settings file to per biome. Some settings remain in the old file
