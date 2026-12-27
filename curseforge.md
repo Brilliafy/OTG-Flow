@@ -1,38 +1,55 @@
-# OpenTerrainGenerator: Flow Edition (`OTG-Flow`)
-
-**WARNING: HARD MUTUAL DEPENDENCY, EXCLUSIVE TARGET & EXPERIMENTAL DISCLAIMER**
-
-*Project status: indefinite hiatus (no longer actively maintained, though all previously reported chunk/dimension corruption issues are resolved and performance is solid).*
-
-All three Flow mods MUST be installed together. Removing any one stops startup:
-- **[OTG-Flow](https://github.com/Brilliafy/OTG-Flow)** (`openterraingenerator`) **REQUIRES** both **[WorldFlow](https://github.com/Brilliafy/WorldFlow)** (`worldflow`) and **[ChunkFlow](https://github.com/Brilliafy/ChunkFlow)** (`chunkflow`).
-- **[WorldFlow](https://github.com/Brilliafy/WorldFlow)** and **[ChunkFlow](https://github.com/Brilliafy/ChunkFlow)** both **REQUIRE** **OTG-Flow** (stock `OpenTerrainGenerator 9.7` is rejected at startup) and each other.
-- Enforced directly in the JARs via acyclic Forge `required-after` ordering (`openterraingenerator` -> `chunkflow` -> `worldflow`) plus runtime `MissingModsException` checks in `FMLPreInitializationEvent` so Forge never hits a circular sort crash.
-
-**Made EXCLUSIVELY for `RLCraft Dregora v1.2.0-beta-3.1`.** Other modpacks, stock RLCraft, or other Dregora versions are untested and unsupported.
-
-**ALWAYS BACK UP YOUR WORLDS before installing or updating.** Tested across **Overworld, Nether, The End, Lost Cities, The Aether, and The Underneath**, but still **should be considered experimental**.
+> **⚠️ WARNING: UNMAINTAINED / HARD MUTUAL DEPENDENCY / EXPERIMENTAL**
+>
+> **Project status: indefinite hiatus.** This project is no longer actively maintained. No further updates, feature additions, or bug fixes are planned, and the repository is archived and read-only. Anyone is welcome to fork it under the terms of the MIT License. All previously reported chunk, biome, BO4, and dimension corruption issues are resolved, and performance is solid.
+>
+> **All three Flow mods MUST be installed together (removing any one prevents startup):**
+> - **OTG-Flow** (`openterraingenerator`) requires both **[WorldFlow](https://www.curseforge.com/minecraft/mc-mods/worldflow)** (`worldflow`) and **[ChunkFlow](https://www.curseforge.com/minecraft/mc-mods/chunkflow)** (`chunkflow`).
+> - **WorldFlow** and **ChunkFlow** both require **OTG-Flow**. Stock `OpenTerrainGenerator 9.7` is rejected at startup.
+> - Enforced directly in the JARs via acyclic Forge `required-after` ordering (`openterraingenerator` -> `chunkflow` -> `worldflow`) plus runtime `MissingModsException` checks in `FMLPreInitializationEvent`.
+>
+> **Made EXCLUSIVELY for `RLCraft Dregora v1.2.0-beta-3.1`.** Other modpacks, stock RLCraft, or other Dregora versions are untested and unsupported.
+>
+> **ALWAYS BACK UP YOUR WORLDS before installing or updating.** Tested across **Overworld, Nether, The End, Lost Cities, The Aether, and The Underneath**, but it should still be considered **experimental**.
 
 ---
 
-`OTG-Flow` (`v9.7.1V` with `v9.10` upstream bugfixes backported) is a concurrency-hardened, heavily optimized fork of [OpenTerrainGenerator](https://www.curseforge.com/minecraft/mc-mods/open-terrain-generator) engineered for Minecraft 1.12.2 on Cleanroom and Forge. It keeps the original `openterraingenerator` mod ID and deterministic worldgen math for `RLCraft Dregora v1.2.0-beta-3.1` while eliminating the mutable seed races, plotter stalls, and multi-gigabyte heap churn of stock OTG.
+# OpenTerrainGenerator: Flow Edition (`OTG-Flow`)
 
-All six major dimensions (Overworld, Nether, The End, The Aether, The Underneath, and Lost Cities) are verified corruption-free with the Flow trio.
+**Thread-Safe, Allocation-Pruned, Concurrency-Hardened World Engine for Minecraft 1.12.2 (`v9.7.1V` + `v9.10` Fixes)**
 
-## Key Differences from Stock OpenTerrainGenerator
+---
 
-| Area | Stock OTG (v9.0 to v9.7) | OTG-Flow (`v9.7.1V` + `v9.10` Fixes) |
-| :--- | :--- | :--- |
-| **Biome pipeline** | Shared mutable RNG fields in `Layer` and global unsynchronized `FifoMap` | `ThreadLocal<Scratch>` layer state, `ThreadLocal<FifoMap>` cache, and isolated `ArraysCache` |
-| **BO4 structure plotter** | Unsynchronized maps and `Thread.sleep(20)` | 1024-stripe `32x32` macro-cell locks, `tryLock()` fast path, `ConcurrentHashMap`, prewarmed bounds and branch trees (`depth=16, budget=2048`) outside locks |
-| **BO4 data structures** | `Stack`/`Vector`, `ArrayList.remove`, `Math.sqrt(Math.pow(...))`, `O(cols^2)` dedup | `LinkedHashSet`, refcounted `HashMap`, exact `long` squared distances, `LongOpenHashSet` column dedup, cached `canSpawnStartInBiome`, indexed `replacesBO3Branches`, lazy `ObjectsToSpawnInfo` |
-| **Coordinate and block churn** | Fresh `ChunkCoordinate` and `BlockPos` per check | 256-slot per-thread canonical `ChunkCoordinate` cache and reusable `MutableBlockPos` in `OTGChunkGenerator.setBlock` |
-| **Object loading and I/O** | `CopyOnWriteArrayList` copies, 512-byte buffers, redundant `.bo4` fallback re-reads | 64 KiB stream buffers, right-sized `[2048, 65536]` settings reader buffers, `ThreadLocal<byte[]>` stream scratch, skipped redundant `"bo4"` fallback |
-| **Worldgen resources** | Boxed `treeChances`, 2D ore height arrays, repeated lookups | Primitive `int[]` `treeChancesArr` with profiling, generation-stamped flat `OreGen` height cache, `PlantGen` air-first skip, `UnderWaterOreGen` squared-radius early exit, `MaterialSet` single-world fast path |
-| **Upstream `v9.10` fixes** | Stale biome bits, oversized biomes, region-internal BO4 save coords, `in` vs `in2` stream read | All fixed and backported (including legacy region-internal coordinate auto-repair on load) |
-| **Build and platform** | Gradle 4.9, ForgeGradle 2.3, legacy Bukkit code | Gradle 8.14.3, ForgeGradle 6.0.44, Bukkit removed, Java 8 bytecode compatible with Java 8 through 25 |
+## ⚠️ Required Suite (The Flow Worldgen Trio)
 
-## Suite-Wide Injected Mods & Optimizations (30 Mixin Configs, 148 Classes)
+`OTG-Flow` runs strictly together with its two required companion mods:
+
+- 🌊 **[WorldFlow](https://www.curseforge.com/minecraft/mc-mods/worldflow):**
+  - **Decoupled 3-Tier Parallel Pipeline:** Generates terrain, carvers, features, lighting, and chunk packets concurrently across multi-core workers with radial spawn-burst prioritization.
+  - **Structure Cascade Eliminator & RYOW:** Converges cross-chunk block placements and eliminates recursive cascading chunk freezes and broken tree skeletons.
+  - **Starlight-Style Lighting & Noise Engine:** Replaces scalar Perlin loops with bit-identical branchless gradients and eliminates chunk-border lighting seams.
+- ⚡ **[ChunkFlow](https://www.curseforge.com/minecraft/mc-mods/chunkflow):**
+  - **Lock-Free Positional Region I/O:** Eliminates Forge's single-thread async clamp and synchronized `.mca` monitor locks.
+  - **Async Save NBT & Pooled Zlib:** Coalesces 8 KiB header flushes, offloads detached NBT saves, and pools `BEST_SPEED` zlib and scratch buffers.
+  - **Velocity-Projected Chunk Streaming:** Prioritizes chunks ahead of fast-moving players (Elytra, mounts, flight) to eliminate void borders.
+
+---
+
+## 🔍 How OTG-Flow Differs from Original OpenTerrainGenerator
+
+Original OpenTerrainGenerator releases (v9.0 through v9.7) were designed for single-threaded Minecraft 1.12.2. Under parallel generation, stock OTG suffers from mutable seed races, plotter stalls, and massive heap churn. `OTG-Flow` keeps the standard `openterraingenerator` mod ID and deterministic worldgen math while fixing those bottlenecks:
+
+- **Thread-Confined Biome Generation:** Replaces mutable shared seed fields in `Layer` and `LayerBiomeInBiome` with worker-isolated `ThreadLocal<Scratch>`, eliminating cross-thread seed corruption and CME/NPE crashes.
+- **Lock-Free Thread-Isolated Biome Cache:** Moves the global unsynchronized `FifoMap` to a dedicated `ThreadLocal<FifoMap>` with isolated `ArraysCache` pooling for zero lock contention.
+- **Per-Thread Canonical Coordinate Pooling:** Adds a 256-slot per-thread bitwise cache in `ChunkCoordinate.fromBlockCoords`, eliminating 27+ GB of coordinate heap churn during BO3/BO4 evaluation.
+- **1024-Stripe `32x32` Macro-Cell BO4 Plotter:** Replaces unsynchronized maps and `Thread.sleep(20)` pauses with 1024-stripe macro-cell locks, `tryLock()` fast paths, `ConcurrentHashMap`, and prewarmed bounds/branch trees (`depth=16, budget=2048`) outside locks so single deep structures stop stalling sibling workers.
+- **Pruned BO4 Data Structures & I/O Buffers:** Replaces `Stack`/`Vector`, `O(cols^2)` `ArrayList` dedup, and `Math.sqrt(Math.pow(...))` with `LinkedHashSet`, refcounted `HashMap`, `LongOpenHashSet`, exact `long` squared distances, 64 KiB stream buffers, right-sized `[2048, 65536]` settings readers, and skipped redundant `"bo4"` fallbacks.
+- **Worldgen Resource Optimizations:** Adds primitive `int[]` `treeChancesArr` with lock-free profiling, generation-stamped flat `OreGen` height caches, `PlantGen` air-first short-circuit, `UnderWaterOreGen` squared-radius early exit, and `MaterialSet` single-world fast paths.
+- **Backported Upstream `v9.10` Bugfixes:** Fixes stale biome bits and oversized biomes in `LayerBiome`, emits true world chunk coords in `StructureDataRegion`, fixes the `in` vs `in2` stream read in `CustomStructureFileManager` (with auto-repair of legacy region-internal coords), and fixes `ChunkCoordinate.regionContains` block conversion.
+- **Reusable `MutableBlockPos` & Modern Toolchain:** Cuts per-block `BlockPos` churn in `OTGChunkGenerator.setBlock`, preserves FermiumMixins ABI (`mergeRegionData` and stock `ObjectSpawner` fields), removes legacy Bukkit code (~9,700 lines), and builds cleanly with Gradle 8.14.3 / ForgeGradle 6.0.44 to Java 8 bytecode compatible with Java 8 through 25.
+
+---
+
+## 🧩 Suite-Wide Injected Mods & Optimizations (30 Mixin Configs, 148 Classes)
 
 Together, **OTG-Flow**, **WorldFlow**, and **ChunkFlow** inject into and optimize the following mods in `RLCraft Dregora v1.2.0-beta-3.1`:
 
@@ -71,30 +88,79 @@ Together, **OTG-Flow**, **WorldFlow**, and **ChunkFlow** inject into and optimiz
 | **UniversalTweaks** | `UTTidyChunkMixin` publish-time compatibility guard |
 | **FancyMenu (Client)** | Fixes title-screen file-descriptor leak (`EMFILE` / `SIGABRT exitcode 6`) under ZGC by closing `IResource` & `ImageIO` streams |
 
-## Latest Measured Wins
+---
 
-Measured on `RLCraft Dregora` running Cleanroom, Java 25, ZGC, 8 GB heap, `WorldFlow 1.0.3` + `ChunkFlow 1.0.1` + `OTG-Flow v9.7.1V` (`worldflow-trace-20261226-110459` baseline vs Pass 5 `latest.log`):
+## 📊 Performance Comparison
 
-| Metric | Prior Baseline | Pass 5 Latest | Change |
+**Pass 5 Live DregoraRL Multi-Dimension Trace** (Cleanroom, Java 25, ZGC, 8 GB heap, `WorldFlow 1.0.3` + `ChunkFlow 1.0.1` + `OTG-Flow v9.7.1V` vs prior OTG-Flow baseline):
+
+| Metric | Prior OTG-Flow Baseline | Pass 5 `OTG-Flow v9.7.1V` | Change |
 | :--- | :---: | :---: | :---: |
-| **`BO4Plot` lock wait total / max** | `257,966 ms` / `13,085.2 ms` | `74,152 ms` / `3,924.4 ms` | **-71% / -70%** |
-| **`BO4Plot` lock hold total / max** | `60,916 ms` / `12,810.8 ms` | `25,268 ms` / `3,702.8 ms` | **-59% / -71%** |
-| **`CustomObjectCollection` load total** | `173,196 ms` | `82,583 ms` | **-52%** |
-| **`TreeGen` total time** | `64,727 ms` | `28,276 ms` | **-56%** |
-| **`CustomObjectGen` total time** | `82,636 ms` | `16,916 ms` | **-80%** |
-| **Average `doPop` per chunk** | `190.7 ms` | `135.7 ms` | **-29%** |
-| **`AsyncRegionLock` contention** | n/a | `4,270 / 4,270` immediate (`cont=0`) | **0% contention** |
-| **Pipeline errors / `SerialFB`** | n/a | `err=0`, `SerialFB=0` | **Zero errors** |
+| **`BO4Plot` lock wait total / max** | `257,966 ms` / `13,085.2 ms` | **`74,152 ms` / `3,924.4 ms`** | **-71% / -70%** |
+| **`BO4Plot` lock hold total / max** | `60,916 ms` / `12,810.8 ms` | **`25,268 ms` / `3,702.8 ms`** | **-59% / -71%** |
+| **`CustomObjectCollection` load total** | `173,196 ms` | **`82,583 ms`** | **-52%** |
+| **`TreeGen` total time** | `64,727 ms` | **`28,276 ms`** | **-56%** |
+| **`CustomObjectGen` total time** | `82,636 ms` | **`16,916 ms`** | **-80%** |
+| **Average `doPop` per chunk** | `190.7 ms` | **`135.7 ms`** | **-29%** |
+| **`AsyncRegionLock` contention** | n/a | **`4,270 / 4,270` immediate (`cont=0`)** | **0% contention** |
+| **Pipeline errors / `SerialFB`** | n/a | **`err=0`, `SerialFB=0`** | **Zero errors** |
 
-On controlled radius-32 (4,225 chunks) tests, the Flow suite hits **140.0 chunks/s** on default OTG terrain (vs 119.3 chunks/s stock OTG and 107.4 chunks/s vanilla no-mods) and **80.3 chunks/s** on cold DregoraRL terrain (vs stock OTG crashing/deadlocking). Latest verification passes **79 / 79** `model_check.py` checks and **148 mixin classes across 30 configs** (99 SRG refmap entries, 83 OTG-Flow ABI refs) in `verify_mixins.py`.
+**Controlled Cold 4,225-Chunk Benchmarks:**
 
-## Installation
+| Setup | Chunk Generation Rate | Concurrency Errors |
+| :--- | :---: | :---: |
+| **Stock OTG v9.7 (DregoraRL, 12 GB ZGC)** | *Crashed / Deadlocked* | Frequent CME / NPE |
+| **OTG-Flow + WorldFlow + ChunkFlow (DregoraRL, 12 GB ZGC)** | **80.3 chunks/s** | **0 Exceptions** |
+| **OTG-Flow + WorldFlow + ChunkFlow (default OTG, 4C/8T)** | **140.0 chunks/s** *(vs 119.3 OTG / 107.4 vanilla)* | **0 Exceptions** |
 
-Install Minecraft `1.12.2` on Cleanroom (recommended) or Forge `14.23.5.2864+`, add MixinBooter (`10.2+`, `11.8+` on plain Forge), remove any older `OpenTerrainGenerator-*.jar`, and place **all three required jars** into `mods/`:
-- `OTG-Flow-1.12.2-v9.7.1V.jar`
-- `worldflow-1.0.3.jar` ([WorldFlow](https://github.com/Brilliafy/WorldFlow))
-- `chunkflow-1.0.1.jar` ([ChunkFlow](https://github.com/Brilliafy/ChunkFlow))
+Latest verification passes **79 / 79** `model_check.py` checks and **148 mixin classes across 30 configs** (99 SRG refmap entries, 83 OTG-Flow ABI refs) in `verify_mixins.py`.
 
-## Credits and License
+---
 
-OTG-Flow is a fork of [OpenTerrainGenerator](https://github.com/PG85/OpenTerrainGenerator) by **Team OTG** (PG85, RutgerKok, Timethor, Oloflarsson, Khorn/Wickth, Authvin, SuperCoder79, and contributors), with upstream `1.12-OTG+` contributions from **Meldexun** ([PR #1020](https://github.com/PG85/OpenTerrainGenerator/pull/1020)) and **NLBlackEagle** ([PR #986](https://github.com/PG85/OpenTerrainGenerator/pull/986), [PR #991](https://github.com/PG85/OpenTerrainGenerator/pull/991)) plus `v9.10` commits `b7cc7ed4` and `828fcb30`. Flow Edition optimizations by Brilliafy under the [MIT License](https://github.com/Brilliafy/OTG-Flow/blob/main/LICENSE).
+## 🧩 Compatibility
+
+- **Exclusive Target:** Built and tested exclusively for **`RLCraft Dregora v1.2.0-beta-3.1`**. Other modpacks, stock RLCraft, or other Dregora versions are untested and unsupported.
+- **Mod ID:** Keeps the standard `openterraingenerator` mod ID, config layout, and deterministic worldgen math.
+- **Dimensions Tested:** Overworld, Nether, The End, Lost Cities, The Aether, and The Underneath.
+- **Platform:** Cleanroom `0.6.x+` (recommended) or Minecraft Forge `14.23.5.2864+` (Java 8 through Java 25).
+
+---
+
+## 📥 Installation
+
+1. Back up your worlds first.
+2. Ensure **Cleanroom** (recommended) or **Minecraft Forge `14.23.5.2864+`** is installed.
+3. Install **MixinBooter** (`10.2+`, `11.8+` recommended on plain Forge).
+4. Remove any existing `OpenTerrainGenerator-*.jar` from your `mods/` folder.
+5. Place **all three required JARs** into `mods/`:
+   - `OTG-Flow-1.12.2-v9.7.1V.jar`
+   - `worldflow-1.0.3.jar` ([WorldFlow](https://www.curseforge.com/minecraft/mc-mods/worldflow))
+   - `chunkflow-1.0.1.jar` ([ChunkFlow](https://www.curseforge.com/minecraft/mc-mods/chunkflow))
+6. Start your server or singleplayer world!
+
+---
+
+## 💬 Frequently Asked Questions (FAQ)
+
+**Q: Can I run OTG-Flow without WorldFlow or ChunkFlow?**
+**A:** No. All three mods enforce mutual hard dependencies at startup because they are built and tested together exclusively for `RLCraft Dregora v1.2.0-beta-3.1`.
+
+**Q: Can I replace stock OTG with OTG-Flow in an existing `RLCraft Dregora v1.2.0-beta-3.1` world?**
+**A:** Yes, as long as you back up your world first and install all three Flow JARs together. OTG-Flow preserves the `openterraingenerator` mod ID and deterministic worldgen math (plus backported `v9.10` fixes).
+
+**Q: Is Bukkit / Spigot supported?**
+**A:** No. Legacy Bukkit code was removed; OTG-Flow targets Forge and Cleanroom 1.12.2 only.
+
+**Q: Is the project still maintained?**
+**A:** No, it is on indefinite hiatus and archived read-only on [GitHub](https://github.com/Brilliafy/OTG-Flow). Anyone is welcome to fork it under the MIT License.
+
+---
+
+## 📜 Open-Source Licensing and Original Credits
+
+**OTG-Flow (OpenTerrainGenerator: Flow Edition)** is an open-source, modernized fork of **[OpenTerrainGenerator (OTG)](https://www.curseforge.com/minecraft/mc-mods/open-terrain-generator)**.
+
+- **Original Mod on CurseForge:** [OpenTerrainGenerator](https://www.curseforge.com/minecraft/mc-mods/open-terrain-generator)
+- **Original Source Code:** [PG85/OpenTerrainGenerator on GitHub](https://github.com/PG85/OpenTerrainGenerator)
+- **License:** Released under the permissive **[MIT License](https://github.com/Brilliafy/OTG-Flow/blob/main/LICENSE)**. All original copyright notices from Team OTG and TerrainControl are preserved in full.
+- **Credits:** Created by **Team OTG** (PG85, RutgerKok, Timethor, Oloflarsson, Khorn/Wickth, Authvin, SuperCoder79, and contributors), with upstream `1.12-OTG+` contributions from **Meldexun** ([PR #1020](https://github.com/PG85/OpenTerrainGenerator/pull/1020)) and **NLBlackEagle** ([PR #986](https://github.com/PG85/OpenTerrainGenerator/pull/986), [PR #991](https://github.com/PG85/OpenTerrainGenerator/pull/991)), plus `v9.10` commits `b7cc7ed4` and `828fcb30`. Flow Edition engineering by Brilliafy.
