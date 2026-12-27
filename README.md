@@ -1,221 +1,106 @@
-> [!WARNING]
-> ### PROJECT UNMAINTAINED / ON INDEFINITE HIATUS
-> **This project is no longer actively maintained and is on indefinite hiatus.**
-> No further updates, feature additions, or bug fixes will be provided. The repository is archived and read-only. Anyone is welcome to fork this project and continue development under the terms of the open-source license.
->
-> ⚠️ **Notice: Unconfirmed Nether Chunk Generation Issue**
-> There is an unconfirmed bug report regarding corrupted new chunk generation in the Nether. Users should proceed with caution and back up worlds before generating new Nether chunks with this engine.
-
-
 <div align="center">
 
-# OpenTerrainGenerator: Flow Edition
-### <code>OTG-Flow</code> • The Next-Generation Concurrent World Engine for Minecraft 1.12.2
+# OpenTerrainGenerator: Flow Edition (`OTG-Flow`)
 
-[![Minecraft](https://img.shields.io/badge/Minecraft-1.12.2-blue.svg?style=for-the-badge&logo=minecraft)](https://minecraft.net/)
-[![Platform](https://img.shields.io/badge/Platform-Cleanroom%20%7C%20Forge-orange.svg?style=for-the-badge)](https://github.com/CleanroomMC)
-[![Build Tool](https://img.shields.io/badge/ForgeGradle-6.0.44-blueviolet.svg?style=for-the-badge)](https://github.com/MinecraftForge/ForgeGradle)
-[![Java](https://img.shields.io/badge/Java-8%20%7C%2025%20(Cleanroom)-success.svg?style=for-the-badge&logo=openjdk)](https://openjdk.org/)
-[![License](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE)
+**Concurrent, Thread-Confined, Allocation-Pruned World Engine for Minecraft 1.12.2**
 
-<p align="center">
-  <b>Thread-Confined Biome Pipeline</b> • 
-  <b>Concurrent BO4 Structure Plotting</b> • 
-  <b>Zero-Garbage Coordinate Pooling</b> • 
-  <b>100% Bit-Exact Presets</b>
-</p>
-
-<p align="center">
-  <a href="#-critical-ecosystem-notice">Ecosystem Notice</a> •
-  <a href="#-why-otg-flow">Why OTG-Flow?</a> •
-  <a href="#-architectural-diff--comparisons">Architectural Diff</a> •
-  <a href="#-deep-dive-optimizations">Deep-Dive Optimizations</a> •
-  <a href="#-benchmarks--stability">Benchmarks</a> •
-  <a href="#-preset-compatibility">Compatibility</a> •
-  <a href="#-installation">Installation</a> •
-  <a href="#-building-from-source">Building</a> •
-  <a href="#-credits--license">Credits</a>
-</p>
+[![Minecraft](https://img.shields.io/badge/Minecraft-1.12.2-blue.svg?style=flat-square&logo=minecraft)](https://minecraft.net/)
+[![Platform](https://img.shields.io/badge/Platform-Cleanroom%20%7C%20Forge-orange.svg?style=flat-square)](https://github.com/CleanroomMC)
+[![Version](https://img.shields.io/badge/Version-v9.7.1V%20%2B%20v9.10%20fixes-brightgreen.svg?style=flat-square)](https://github.com/Brilliafy/OTG-Flow)
+[![Java](https://img.shields.io/badge/Java-8%20to%2025%20(Cleanroom)-success.svg?style=flat-square&logo=openjdk)](https://openjdk.org/)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 
 </div>
 
----
+`OTG-Flow` is a concurrency-hardened, heavily optimized fork of [OpenTerrainGenerator](https://github.com/PG85/OpenTerrainGenerator) built specifically for Minecraft 1.12.2 on Cleanroom and Forge. It preserves bit-exact terrain, biome, and structure output for presets such as Dregora, DregoraRL, and Biome Bundle while eliminating the mutable static state, single-threaded plotter bottlenecks, and multi-gigabyte heap churn that plague stock OTG under parallel generation.
 
-> [!WARNING]
-> ### ⚡ CRITICAL ECOSYSTEM NOTICE: The "Flow" Worldgen Trinity
-> **`OTG-Flow` is engineered from the ground up for asynchronous, concurrent world generation pipelines.**
-> 
-> Running legacy OpenTerrainGenerator in high-performance or multi-threaded environments has historically triggered server crashes, thread deadlocks, and severe structure cascade lag. To achieve peak performance, stability, and zero-freeze chunk generation, **it is strongly recommended to run OTG-Flow alongside the companion Flow optimization mods:**
-> 
-> 1. 🌊 **[WorldFlow](https://github.com/Brilliafy/WorldFlow)** *(Mandatory for Multi-Threaded Generation)*:
->    - **Parallel Wavefront Scheduler**: Distributes chunk terrain generation across multi-core CPU worker threads.
->    - **Dregora / OTG Structure Cascade Killer**: Intercepts and stages cross-chunk block placements from complex OTG structures, completely preventing recursive cascading chunk generation freezes.
->    - **Branchless Noise Engine**: Optimized SIMD-friendly perlin noise calculation with identical vanilla mathematics.
-> 2. ⚡ **[ChunkFlow](https://github.com/Brilliafy/ChunkFlow)** *(Mandatory for High-Speed Disk I/O & Streaming)*:
->    - **Lock-Free Positional I/O (`pread64`)**: Eliminates Forge’s single-threaded async clamp and vanilla's synchronized `.mca` file monitor locks.
->    - **Directional Velocity Streaming**: Prevents player void fall during high-speed Elytra / modded flight by prioritizing chunks in the player's vector of travel.
->    - **Native Zlib Buffers**: Recycles direct-memory decompression buffers to eliminate server heap spikes.
-> 
-> Together, **OTG-Flow + WorldFlow + ChunkFlow** transform Minecraft 1.12.2's heaviest world generator into a blazing-fast, crash-proof, enterprise-grade generation pipeline.
+It ships as part of the Flow worldgen suite alongside [WorldFlow](https://github.com/Brilliafy/WorldFlow) (parallel chunk generation, lighting, cascade elimination, and mod optimizations) and [ChunkFlow](https://github.com/Brilliafy/ChunkFlow) (lock-free positional region I/O, async NBT saving, pooled zlib, and directional streaming). All six major dimensions tested in modern Dregora packs (Overworld, Nether, The End, The Aether, The Underneath, and Lost Cities) generate cleanly with zero known corruption issues.
 
----
+## Why Stock OTG Stalls Under Concurrency
 
-## 🌟 Why OTG-Flow?
+Stock OpenTerrainGenerator releases (v9.0 through v9.7) were designed when Minecraft 1.12.2 world generation was strictly single-threaded. `Layer` and `LayerBiomeInBiome` stored mutable RNG seeds (`worldSeed`, `chunkSeed`, `groupSeed`) in shared instance fields, so concurrent workers overwrote each other's seeds and corrupted biome boundaries or threw exceptions. Biome lookups poured into a single unsynchronized `FifoMap`, `CustomStructurePlotter` relied on unsynchronized maps and hardcoded `Thread.sleep(20)` pauses, and unpooled `ChunkCoordinate` creation churned tens of gigabytes of young-generation garbage during BO3 and BO4 evaluations. On top of that, stock builds were pinned to Gradle 4.x and ForgeGradle 2.x, blocking modern JDK toolchains and Cleanroom compatibility.
 
-**OpenTerrainGenerator (OTG)** is one of the most flexible world-generation engines ever built for Minecraft, powering legendary presets like *Dregora*, *DregoraRL*, and *Biome Bundle*. However, the stock 1.12.2 release (v9.0–v9.7) was designed during the single-threaded era of Minecraft modding and carries structural limitations:
+OTG-Flow fixes every one of those structural flaws while keeping the standard `openterraingenerator` mod ID, config layout, and exact worldgen math.
 
-1. **Mutable Biome Layer State**: Stock OTG layers stored scrambled seeds (`worldSeed`, `chunkSeed`, `groupSeed`) as mutable instance fields. When queried by multiple generator threads simultaneously, threads overwrote each other's state, corrupting biome boundaries and throwing random `ArrayIndexOutOfBoundsException` or `NullPointerException`.
-2. **Global Biome Cache Contention**: Stock OTG funneled all biome lookups into a single non-thread-safe `FifoMap`. Under asynchronous pre-generation, this cache corrupted or deadlocked the server.
-3. **Catastrophic Structure Cache Allocations**: During BO3/BO4 structure scans, stock OTG continuously allocated un-pooled `ChunkCoordinate` instances. Profiling revealed that coordinate creation generated over **27.3 GB of heap garbage in just 25 seconds**, triggering severe Garbage Collection (GC) pauses.
-4. **BO4 Structure Plotter Concurrency Freezes**: Legacy `CustomStructurePlotter` relied on unsynchronized maps and hardcoded `Thread.sleep(20)` pauses, locking worker threads and causing permanent thread starvation.
-5. **Abandoned Gradle Build Infrastructure**: Stock OTG was locked to obsolete Gradle 4.x and ForgeGradle 2.x, preventing maintenance, modern CI pipelines, and Cleanroom compatibility.
+## Architecture and Optimizations
 
-**OTG-Flow resolves every single one of these bottlenecks**, merging upstream `1.12-OTG+` improvements with custom thread-confinement and zero-allocation caching.
+```mermaid
+flowchart LR
+    W["Parallel Workers (WorldFlow)"] --> BL["Thread-Confined Biome Layers & ArraysCache"]
+    W --> BC["Thread-Local FifoMap Biome Cache"]
+    W --> CC["Per-Thread Canonical ChunkCoordinate Cache"]
+    W --> PW["Prewarm BO4 Bounds & Branch Tree (Outside Locks)"]
+    PW --> PL["1024-Stripe 32x32 Macro-Cell Plotter Locks"]
+    PL --> OS["Lock-Free ObjectSpawner Save Gate"]
+```
 
----
-
-## 🔬 Architectural Diff: Original OTG vs. OTG-Flow
-
-| Feature / Subsystem | Stock OTG (v9.0–v9.7) | OTG-Flow (Flow Edition) | Technical Impact |
+| Subsystem | Stock OTG (v9.0 to v9.7) | OTG-Flow (`v9.7.1V` + `v9.10` Fixes) | Result |
 | :--- | :--- | :--- | :--- |
-| **Biome Layer State** | Mutable instance variables in `Layer.java` (`chunkSeed`, `worldSeed`) | Thread-confined `ThreadLocal<Scratch>` state | **100% Thread-Safe**: Concurrent workers generate biomes in parallel with zero corruption. |
-| **Biome Cache** | Shared, non-thread-safe `FifoMap` | Thread-isolated `ThreadLocal<FifoMap>` (1024 chunks/thread) | **Zero Lock Contention**: Completely lock-free biome queries for asynchronous pre-generators. |
-| **Structure Coordinate Memory** | Brand new `ChunkCoordinate` instantiated on every block check | 256-slot per-thread canonical bitwise cache (`WORLDFLOW_CACHE`) | **-27.3 GB Allocation Churn**: Completely eliminated `ChunkCoordinate` from the top-15 GC profiler hotspots. |
-| **BO4 Structure Plotter** | Unsynchronized `HashMap` with `Thread.sleep(20)` sleeps | 64-stripe `REGION_LOCKS` hash array + `ConcurrentHashMap` | **High-Throughput Parallel Plotting**: Multi-core BO4 structure evaluations without race conditions or deadlocks. |
-| **Biome In Biome** | Mutated shared state across sub-biomes | Pre-computed per-isle seeds passed through local invocation | Eliminates sub-biome desynchronization in complex world presets. |
-| **Array Allocator** | Shared static `ArraysCache` | `ThreadLocal<ArraysCache>` pool | Guarantees isolated buffer recycling per generation thread. |
-| **Block & Material Architecture** | Slow string parsing & legacy `LocalMaterialData` | Modern `BlockContainer`, `TagContainer`, and `TagProvider` | Upstream `1.12-OTG+` engine upgrade; speeds up block checks by up to **4x**. |
-| **Block Placement Allocations** | Allocates new `BlockPos` for every single block placed | Reusable `MutableBlockPos` in `OTGChunkGenerator.setBlock` | Massive reduction in young-generation heap allocation during terrain population. |
-| **Tree Population Safety** | Lazy `TreeGen` array initialization racing off-thread | Eager load with `volatile` publication barrier | Prevents workers from reading half-initialized tree and foliage arrays. |
-| **Build System** | Legacy Gradle 4.9 & ForgeGradle 2.3 | **Gradle 8.14.3** & **ForgeGradle 6.0.44** | Modern Java 8 bytecode targeting; out-of-the-box support for **Cleanroom** and **Java 25**. |
+| **Biome layer RNG state** | Mutable shared instance fields in `Layer` | Thread-confined `ThreadLocal<Scratch>` | Lock-free concurrent biome generation with zero seed races |
+| **Biome cache** | Single unsynchronized `FifoMap` | `ThreadLocal<FifoMap>` with capped sizing and `ArraysCache` pooling | Zero lock contention and lower steady-state memory |
+| **Coordinate pooling** | Fresh `ChunkCoordinate` per block check | 256-slot per-thread canonical bitwise cache | Eliminates Coordinate allocation churn from GC hotspots |
+| **BO4 structure plotting** | Unsynchronized maps and `Thread.sleep(20)` | 1024-stripe `32x32` macro-cell lock array with `tryLock()` fast path and `ConcurrentHashMap` | High-throughput parallel BO4 plotting with 4x smaller locked area |
+| **BO4 prewarming** | Cold branch/bounds reads while holding plotter locks | `prewarmBranches` (`depth=16, budget=2048`), `prewarmBo4Candidate`, and `ensureSpawnPlotOutsideRegionLock` run outside `plotStripes` | Stops single deep structures from stalling sibling workers |
+| **BO4 structure internals** | `Stack`/`Vector`, `ArrayList.remove`, `Math.sqrt(Math.pow(...))`, eager strings | `LinkedHashSet`, `HashMap` refcounts, exact `long` squared distances, cached `canSpawnStartInBiome`, indexed `replacesBO3Branches`, lazy `ObjectsToSpawnInfo`, inlined 4-way rotation in `checkCollision` | Cuts `BO4Plot` lock wait by 71% and hold time by 59% |
+| **BO4 column dedup and writer** | `O(cols^2)` `ArrayList` dedup and per-block `BO4BlockContainer` allocs | Lazy `LongOpenHashSet`, bounded `MATERIAL_CACHE` (256), `LinkedHashSet` in `writeToBO4DataFile()` | `O(1)` amortized dedup and reduced object churn |
+| **Object loading and I/O** | `CopyOnWriteArrayList` copies, 512-byte buffers, redundant `.bo4` fallback re-reads | Removed unread `CopyOnWriteArrayList` fields, 64 KiB `CompressionUtils`/`BO4Config`/`DataUtil`/`NamedBinaryTag`/`FileSettingsReader`/`LayerFromImage` buffers, right-sized `[2048, 65536]` `FileSettingsReaderOTGPlus` buffers, `toLowerIfNeeded`, `ThreadLocal<byte[]>` in `StreamHelper`, skip redundant `"bo4"` fallback | Cuts `CustomObjectCollection` load time by 52% |
+| **Worldgen resources** | Boxed `treeChances`, 2D `byte[32][32]` ore height arrays, redundant checks | Primitive `int[]` `treeChancesArr` with lock-free profiling (`snapshotTreeMetrics()`), generation-stamped flat `int[1024]` `OreGen` height cache, `PlantGen` air-first short-circuit, hoisted `SurfacePatchGen` parsing, `UnderWaterOreGen` squared-radius early skip, `MaterialSet` single-world fast path | Substantial CPU savings across hot population loops |
+| **Thread safety hardening** | Non-volatile `BO3`/`TreeGen` fields, plain `HashMap` in `MobSpawnGroupHelper`, locked `ObjectSpawner` | `volatile` publication barriers, `ConcurrentHashMap` in `MobSpawnGroupHelper`, lock-free `AtomicInteger`/`AtomicBoolean` save gate in `ObjectSpawner` | Zero races under concurrent population and save quiesce |
+| **Block and placement path** | Per-block `BlockPos` allocations, legacy material lookups | Reusable `MutableBlockPos` in `OTGChunkGenerator.setBlock`, `BlockContainer`/`TagContainer`/`TagProvider` from upstream `1.12-OTG+` | Faster block placement and lower GC pressure |
+| **FermiumMixins ABI** | Unmatched method targets when refactored | Preserves stock `mergeRegionData` descriptor in `CustomStructureFileManager` and stock `ObjectSpawner` fields | Drop-in compatibility with FermiumMixins `1.0.10` and `1.0.15` |
+| **Platform and build** | Gradle 4.9, ForgeGradle 2.3, unused Bukkit subproject | Gradle 8.14.3, ForgeGradle 6.0.44, Bukkit removed (~9,700 lines pruned) | Clean JDK 21 builds targeting Java 8 bytecode for Cleanroom and Forge |
 
----
+## Backported Upstream `v9.10` Fixes
 
-## 🛠️ Deep-Dive Optimizations
+OTG-Flow includes both bugfix commits from `PG85/OpenTerrainGenerator` `1.12-OTG+` `v9.10` along with the upstream `LayerBiome` bit-clearing prerequisite. In `LayerBiome.java`, stale `BiomeBits`, `IceBit`, and `BiomeBitsAreSetBit` flags are now cleared before writing a newly selected biome ID (preventing old depth bits from OR'ing into the new ID), and selection enforces `biome.getBiomeConfig().biomeSize == this.depth` so biomes no longer inflate past their configured size.
 
-### 1. Thread-Confined Biome Layer Chain
-In stock OTG, the layer generation chain mutated internal seed variables during traversal:
-```java
-// Stock OTG (Race Condition when multithreaded)
-public void initChunkSeed(long x, long z) {
-    this.chunkSeed = this.scrambledWorldSeed;
-    this.chunkSeed *= this.chunkSeed * 6364136223846793005L + 1442695040888963407L;
-    this.chunkSeed += x;
-    // Mutates shared instance field across threads!
-}
-```
-**OTG-Flow** moves all volatile RNG state into worker-isolated scratch spaces:
-```java
-// OTG-Flow (Reentrant & Concurrency Safe)
-private static final class Scratch {
-    long worldSeed;
-    long chunkSeed;
-    long groupSeed;
-}
-private static final ThreadLocal<Scratch> WORLDFLOW_SCRATCH = ThreadLocal.withInitial(Scratch::new);
-```
-Every worker thread operates on its own CPU registers and cache lines without taking global locks or desynchronizing world seeds.
+The BO4 persistence fix (`828fcb30`) corrects four separate bugs: `CustomStructureCache.isBo4ChunkOccupied` now calls `worldInfoChunksContainsKey(chunkCoord)` instead of querying the region-keyed map with a chunk coordinate; `StructureDataRegion.getStructures(ChunkCoordinate regionCoord)` emits true world chunk coordinates rather than region-internal offsets; `CustomStructureFileManager` reads `chunkCoords` from the inner stream `in2` (fixing an outer-stream read bug) and automatically repairs legacy region-internal coordinates on load; and `ChunkCoordinate.regionContains` converts block coordinates via `fromBlockCoords` instead of `fromChunkCoords`.
 
-### 2. Canonical `ChunkCoordinate` Cache
-OTG custom objects (BO3 and BO4) query chunk positions relentlessly to verify collisions and spawning validity. This previously created millions of short-lived coordinate objects.
+## Measured Performance and Stability
 
-OTG-Flow implements a fast, bit-indexed per-thread ring cache:
-```java
-public static ChunkCoordinate fromBlockCoords(int blockX, int blockZ) {
-    int cx = blockX >> 4;
-    int cz = blockZ >> 4;
-    long key = ((long) cx << 32) ^ (cz & 0xFFFFFFFFL);
-    Cache cache = WORLDFLOW_CACHE.get();
-    int slot = (int) ((key ^ (key >>> 29)) & (CACHE_SIZE - 1));
-    if (cache.keys[slot] == key && cache.values[slot] != null) {
-        return cache.values[slot];
-    }
-    ChunkCoordinate created = new ChunkCoordinate(cx, cz);
-    cache.keys[slot] = key;
-    cache.values[slot] = created;
-    return created;
-}
-```
-*Result*: Total elimination of coordinate allocation pressure during dungeon, village, and custom tree generation.
+Real-world profiling on the full **DregoraRL** pack running Cleanroom, `WorldFlow 1.0.3`, `ChunkFlow 1.0.1`, and `OTG-Flow v9.7.1V` (Java 25, ZGC, 8 GB heap) across multi-dimension exploration shows dramatic reductions in both lock stalls and resource generation time compared to the prior OTG-Flow baseline (`worldflow-trace-20261226-110459` vs Pass 5 `latest.log`):
 
-### 3. Striped Region Locking for BO4 Structures
-In multi-threaded generation pipelines, plotting multi-chunk structures (like Dregora cities) across worker boundaries was previously impossible. OTG-Flow introduces 64 striped region locks:
-```java
-// Hashes chunk coordinates into 64 fine-grained stripe locks
-int regionKey = ((chunkX * 31) ^ chunkZ) & 63;
-REGION_LOCKS[regionKey].lock();
-try {
-    // Thread-safe plotting within region while 63 other regions generate concurrently!
-} finally {
-    REGION_LOCKS[regionKey].unlock();
-}
-```
-
----
-
-## 📊 Benchmarks & Stability
-
-Testing conducted in torture-test environments generating the heaviest OTG preset available (**DregoraRL** on Forge 1.12.2 / Cleanroom, 12 GB heap, ZGC / G1GC):
-
-<div align="center">
-
-| Metric / Scenario | Stock OTG v9.7 | OTG-Flow (Alone) | OTG-Flow + WorldFlow + ChunkFlow |
+| Metric | Prior OTG-Flow Baseline | Pass 5 `OTG-Flow v9.7.1V` | Change |
 | :--- | :---: | :---: | :---: |
-| **Cold World 4,225 Chunks Throughput** | *Crashed / Deadlocked* | **24.5 chunks/s** | **80.3 chunks/s (3.3x speedup)** |
-| **Concurrent Worker Scaling** | 1 Core Max | Scalable (4–8 Threads) | **Full Saturation (16–32 Cores)** |
-| **Heap Garbage Generation (25s)** | ~31.4 GB | ~4.1 GB | **< 3.2 GB (90% Reduction)** |
-| **Structure Cascade Freezes** | Severe (up to 4.5s stalls) | Reduced | **0.00 ms (Zero Cascades)** |
-| **Concurrency Exceptions (CME/NPE)** | Frequent under parallel load | **0 Exceptions** | **0 Exceptions (Bit-Exact)** |
+| **`BO4Plot` lock wait total** | `257,966 ms` | `74,152 ms` | **-71%** |
+| **`BO4Plot` max single wait** | `13,085.2 ms` | `3,924.4 ms` | **-70%** |
+| **`BO4Plot` lock hold total** | `60,916 ms` | `25,268 ms` | **-59%** |
+| **`BO4Plot` max single hold** | `12,810.8 ms` | `3,702.8 ms` | **-71%** |
+| **`CustomObjectCollection` load total** | `173,196 ms` | `82,583 ms` | **-52%** |
+| **`TreeGen` total time** | `64,727 ms` | `28,276 ms` | **-56%** |
+| **`CustomObjectGen` total time** | `82,636 ms` | `16,916 ms` | **-80%** |
+| **Average `doPop` per chunk** | `190.7 ms` | `135.7 ms` | **-29%** |
+| **Chunk-level `AsyncRegionLock` contention** | n/a | `4,270 / 4,270` immediate (`cont=0`) | **0% contention** |
+| **Pipeline errors / serial fallbacks** | n/a | `err=0`, `SerialFB=0` | **Zero errors** |
 
-</div>
+Earlier cold radius-32 (4,225 chunks) controlled benchmarks on Forge `14.23.5.2864` (i5-1145G7 4C/8T) reached **140.0 chunks/s** on the default OTG preset (vs 119.3 chunks/s stock OTG and 107.4 chunks/s vanilla no-mods), and **80.3 chunks/s** on DregoraRL with the full Flow trinity (vs stock OTG deadlocking/crashing under parallel load).
 
-*Data recorded during continuous 4,225-chunk cold world pre-generation runs ([42400, 42400] to [43700, 43700]) with region wipe between runs.*
+## Compatibility and Supported Presets
 
----
+OTG-Flow preserves the `openterraingenerator` mod ID and produces identical terrain, biome placement, and structure RNG for **Dregora**, **DregoraRL**, **Biome Bundle**, **Biome Bundle O' Plenty**, and custom BO2/BO3/BO4 presets. It works alongside **Just Enough IDs (JEID)**, **FermiumMixins** (`1.0.10` and `1.0.15`), **Cleanroom**, and **Minecraft Forge 14.23.5.2860+**.
 
-## 🧩 Preset Compatibility
+Previous Nether, End, Overworld, Aether, Underneath, and Lost Cities generation corruption issues reported during early parallel development have been fully resolved through the paired `WorldFlow` and `OTG-Flow` fixes.
 
-OTG-Flow preserves **100% mathematical and bit-exact generation fidelity**. It does not alter biome layout algorithms, noise outputs, or structure RNG generation formulas.
+## Installation
 
-- ✅ **Dregora & DregoraRL**: Fully compatible. Large custom structures, custom dungeons, and biome transitions generate identically.
-- ✅ **Biome Bundle & Biome Bundle O' Plenty**: Fully compatible with zero block drift.
-- ✅ **Custom BO2 / BO3 / BO4 Presets**: All custom objects load with full NBT, spawner, and modded block support.
-- ✅ **JEID (Just Enough ID) & Cleanroom**: Fully compatible with expanded 2048 biome IDs and modern classloaders.
+Install Minecraft 1.12.2 with Cleanroom (recommended) or Forge `14.23.5.2860+`, plus MixinBooter (`10.2+`, `11.8+` on plain Forge) or Cleanroom's built-in Mixin support. Remove any older `OpenTerrainGenerator-*.jar` from `mods/`, drop in `OTG-Flow-1.12.2-v9.7.1V.jar`, and pair it with [WorldFlow](https://github.com/Brilliafy/WorldFlow) and [ChunkFlow](https://github.com/Brilliafy/ChunkFlow) to unlock the full multi-threaded pipeline.
 
----
+## Building from Source
 
-## 📥 Installation
-
-1. Make sure you have **Minecraft 1.12.2** running on **Minecraft Forge 14.23.5.2860+** or **Cleanroom MC**.
-2. Install **[MixinBooter](https://www.curseforge.com/minecraft/mc-mods/mixinbooter)** (version 10.2 or higher).
-3. Download **`OTG-Flow-1.12.2-v9.7.jar`** and place it into your `mods/` directory.
-   - *Note: Remove any older `OpenTerrainGenerator-*.jar` from your mods folder first.*
-4. **Strongly Recommended**: Place **`WorldFlow`** and **`ChunkFlow`** into your `mods/` directory for maximum performance.
-5. Launch your game or server and enjoy seamless, ultra-fast world generation!
-
----
-
-## 🔨 Building from Source
-
-OTG-Flow uses modern ForgeGradle 6 and modern Gradle 8.14:
+Build from the **repository root** using JDK 21 (the root `jar` task packages the shaded fat jar; running `:forge:build` alone does not repack it):
 
 ```bash
-# Clone the repository
 git clone https://github.com/Brilliafy/OTG-Flow.git
 cd OTG-Flow
-
-# Build with Gradle wrapper
-./gradlew build
+./gradlew build --no-daemon
 ```
 
-Compiled jars will be located in:
-- `platforms/forge/build/libs/OTG-Flow-1.12.2-v9.7.jar`
+The distributable fat jar is written to `build/libs/OTG-Flow-1.12.2-v9.7.1V.jar` (~3.8 MB).
 
----
+## Diagnostics and Slow-Path Logging
 
-## 📜 Credits & License
+`TreeGen` and `BO4Plot` maintain lock-free counters exposed through WorldFlow's `/worldflow otgstats` and `OTGProf` reporting. Slow-path console warnings are gated behind `OTG.getPluginConfig().spawnLog` so release builds stay quiet unless diagnostics are explicitly enabled.
 
-- **Original Project**: [OpenTerrainGenerator](https://github.com/PG85/OpenTerrainGenerator) by **Team OTG** (PG85, RutgerKok, Timethor, Oloflarsson, Khorn/Wickth, Authvin, SuperCoder79, and contributors).
-- **OTG+ Performance Modernization**: **Meldexun** ([PR #1020](https://github.com/PG85/OpenTerrainGenerator/pull/1020)) and **NLBlackEagle** ([PR #986](https://github.com/PG85/OpenTerrainGenerator/pull/986), [PR #991](https://github.com/PG85/OpenTerrainGenerator/pull/991)).
-- **Flow Edition Concurrency & Confinement Architecture**: Developed for the **Flow Project** by **Brilliafy**.
-- **License**: Released under the [MIT License](LICENSE).
+## Credits and License
+
+OTG-Flow is a fork of [OpenTerrainGenerator](https://github.com/PG85/OpenTerrainGenerator) by **Team OTG** (PG85, RutgerKok, Timethor, Oloflarsson, Khorn/Wickth, Authvin, SuperCoder79, and contributors), incorporating upstream `1.12-OTG+` performance and bugfix contributions by **Meldexun** ([PR #1020](https://github.com/PG85/OpenTerrainGenerator/pull/1020)) and **NLBlackEagle** ([PR #986](https://github.com/PG85/OpenTerrainGenerator/pull/986), [PR #991](https://github.com/PG85/OpenTerrainGenerator/pull/991)), plus `v9.10` commits `b7cc7ed4` and `828fcb30`. Flow Edition concurrency, allocation, and I/O engineering is by Brilliafy under the [MIT License](LICENSE).

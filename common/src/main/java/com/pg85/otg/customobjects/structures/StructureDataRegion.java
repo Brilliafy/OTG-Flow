@@ -56,12 +56,15 @@ public class StructureDataRegion
         return ok;
     }
 
-    public Stream<Map.Entry<ChunkCoordinate, CustomStructure>> getStructures()
+    // Returns world chunk coordinates (not region-internal coordinates) for each structure in this region.
+    public Stream<Map.Entry<ChunkCoordinate, CustomStructure>> getStructures(ChunkCoordinate regionCoord)
     {
+        int baseX = regionCoord.getChunkX() * REGION_SIZE;
+        int baseZ = regionCoord.getChunkZ() * REGION_SIZE;
         return IntStream.range(0, REGION_SIZE * REGION_SIZE)
                 .<Map.Entry<ChunkCoordinate, CustomStructure>>mapToObj(i -> {
                     CustomStructure s = this.structures.get(i);
-                    return s == null ? null : new SimpleEntry<>(ChunkCoordinate.fromChunkCoords(i / REGION_SIZE, i % REGION_SIZE), s);
+                    return s == null ? null : new SimpleEntry<>(ChunkCoordinate.fromChunkCoords(baseX + i / REGION_SIZE, baseZ + i % REGION_SIZE), s);
                 })
                 .filter(e -> e != null);
     }

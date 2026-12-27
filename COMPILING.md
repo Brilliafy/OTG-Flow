@@ -1,38 +1,27 @@
-# Compiling
-Thanks for your interest in compiling OpenTerrainGenerator.
+# Compiling OTG-Flow
 
-## Before you start
-First of all, you need to obtain a copy of the source of OpenTerrainGenerator. Clone
-it using Git, or download it as a [ZIP file][].
+OTG-Flow uses **Gradle 8.14.3** and **ForgeGradle 6.0.44** and targets **Java 8 bytecode** for Minecraft 1.12.2 (compatible with both Minecraft Forge and Cleanroom runtimes on Java 8 through 25). The legacy Bukkit/Spigot subproject and Gradle 4 tasks (`setupDecompWorkspace`, `createreleasejar`) have been removed.
 
-You also need to have the [JDK][JDK 7] installed. You will need version 7 or
-newer.
+## Prerequisites
 
-## Setting up the project
+Install **JDK 21** (recommended for running Gradle 8.14 + ForgeGradle 6) and make sure `JAVA_HOME` points to it before building.
 
-Run:
-1. gradle setupDecompWorkspace
-2. gradle eclipse
-3. gradle build
+## Building the Fat Jar
 
-- For Forge, copy META-INF.jar to run/mods, this will enable OTG-Core, the core-mod part of OTG.
-- If you're using an OTG jar in-dev, be sure to copy the accesstransformer rules from \platforms\forge\src\main\resources\META-INF\openterraingenerator_at.cfg and run gradle setupDecompWorkspace.
+Always invoke Gradle from the **repository root**, not inside `:forge`: running `:forge:build` alone does not repack the shaded root fat jar.
 
-## Creating JAR files
+```bash
+./gradlew build --no-daemon
+```
 
-Run:
-1. gradle build
-2. gradle createreleasejar
+The distributable jar is output at:
 
-You will be left with a Spigot plugin in `platforms/bukkit/build/distributions/`,
-a Forge mod in `platforms/forge/build/distributions` and a file that runs
-on both in `releases/build/distributions`.
+```text
+build/libs/OTG-Flow-1.12.2-v9.7.1V.jar
+```
 
-Some commands will fail if the Forge web servers are offline. In that
-case, simply try running the command again.
+It should be roughly **3.8 MB** because it shades the `:common` module and runtime dependencies alongside `:forge`.
 
-### Importing the project
-Import existing project -> Point to OTG root folder.
+## Importing into an IDE
 
-### Running the Forge client or server
-Create run/debug configurations for Forge and Spigot as for any mod/plugin.
+Import the repository root as a Gradle project using JDK 21 for the Gradle JVM. Access transformer rules live in `platforms/forge/src/main/resources/META-INF/openterraingenerator_at.cfg`.
