@@ -19,7 +19,7 @@
 
 [![Minecraft](https://img.shields.io/badge/Minecraft-1.12.2-blue.svg?style=flat-square&logo=minecraft)](https://minecraft.net/)
 [![Platform](https://img.shields.io/badge/Platform-Cleanroom%20%7C%20Forge-orange.svg?style=flat-square)](https://github.com/CleanroomMC)
-[![Version](https://img.shields.io/badge/Version-v9.7.2V%20%2B%20v9.10%20fixes-brightgreen.svg?style=flat-square)](https://github.com/Brilliafy/OTG-Flow)
+[![Version](https://img.shields.io/badge/Version-v9.7.3V%20%2B%20v9.10%20fixes-brightgreen.svg?style=flat-square)](https://github.com/Brilliafy/OTG-Flow)
 [![Java](https://img.shields.io/badge/Java-8%20to%2025%20(Cleanroom)-success.svg?style=flat-square&logo=openjdk)](https://openjdk.org/)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 
@@ -47,7 +47,7 @@ flowchart LR
     PL --> OS["Lock-Free ObjectSpawner Save Gate"]
 ```
 
-| Subsystem | Stock OTG (v9.0 to v9.7) | OTG-Flow (`v9.7.2V` + `v9.10` Fixes) | Result |
+| Subsystem | Stock OTG (v9.0 to v9.7) | OTG-Flow (`v9.7.3V` + `v9.10` Fixes) | Result |
 | :--- | :--- | :--- | :--- |
 | **Biome layer RNG state** | Mutable shared instance fields in `Layer` | Thread-confined `ThreadLocal<Scratch>` | Lock-free concurrent biome generation with zero seed races |
 | **Biome cache** | Single unsynchronized `FifoMap` | `ThreadLocal<FifoMap>` with capped sizing and `ArraysCache` pooling | Zero lock contention and lower steady-state memory |
@@ -138,9 +138,9 @@ Previous Nether, End, Overworld, Aether, Underneath, and Lost Cities generation 
 ## Installation
 
 Install Minecraft 1.12.2 with Cleanroom (recommended) or Forge `14.23.5.2864+`, plus MixinBooter (`10.2+`, `11.8+` on plain Forge). Remove any older `OpenTerrainGenerator-*.jar` from `mods/` and install **all three required jars together**:
-- `OTG-Flow-1.12.2-v9.7.2V.jar`
-- `worldflow-1.0.4.jar` ([WorldFlow](https://github.com/Brilliafy/WorldFlow))
-- `chunkflow-1.0.2.jar` ([ChunkFlow](https://github.com/Brilliafy/ChunkFlow))
+- `OTG-Flow-1.12.2-v9.7.3V.jar`
+- `worldflow-1.0.5.jar` ([WorldFlow](https://github.com/Brilliafy/WorldFlow))
+- `chunkflow-1.0.3.jar` ([ChunkFlow](https://github.com/Brilliafy/ChunkFlow))
 
 ## Building from Source
 
@@ -152,7 +152,7 @@ cd OTG-Flow
 ./gradlew build --no-daemon
 ```
 
-The distributable fat jar is written to `build/libs/OTG-Flow-1.12.2-v9.7.2V.jar` (~3.8 MB).
+The distributable fat jar is written to `build/libs/OTG-Flow-1.12.2-v9.7.3V.jar` (~3.8 MB).
 
 ## Diagnostics and Slow-Path Logging
 

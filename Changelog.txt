@@ -1,3 +1,9 @@
+OTG-Flow v9.7.3V (2027-01-01) - High-Core-Count Deadlock & Prewarm Re-entrancy Fixes:
+- Replaced unsynchronized plotWriteMonitor/plotStripes separation in CustomStructurePlotter with a fair ReentrantReadWriteLock (plotModeLock): normal striped BO4 plotters share readLock while global/spawn/huge BO4 plotters and deterministic planning acquire exclusive writeLock. Strict lock order: spawnPlotMonitor -> plotModeLock -> plotStripes[ascending].
+- Updated planChunkDeterministic to invoke ensureSpawnPlotOutsideRegionLock, wrapped plotStripes locking in try/finally with lockedCount tracking to prevent partial lock leaks, and guarded the legacy spawn-plot check inside plotStructuresInternal with plotModeLock.isWriteLockedByCurrentThread().
+- Keyed PREWARM_FUTURES by (worldName + '\0' + name) to prevent cross-world collisions and added a ThreadLocal ACTIVE_PREWARMS re-entrancy guard to stop self-deadlock 15s stalls on cyclic BO4 branch graphs.
+- Bumped version from v9.7.2V to v9.7.3V (OTG-Flow-1.12.2-v9.7.3V.jar) and updated companion jar references to worldflow-1.0.5.jar and chunkflow-1.0.3.jar.
+
 OTG-Flow v9.7.2V (2026-12-27) - Final Hiatus Release & Version Bump:
 - Bumped version from v9.7.1V to v9.7.2V (OTG-Flow-1.12.2-v9.7.2V.jar) and updated companion jar references to worldflow-1.0.4.jar and chunkflow-1.0.2.jar to avoid conflicts with prior releases.
 - Enforced mutual hard dependencies in FMLPreInitializationEvent (MissingModsException when worldflow or chunkflow is missing).

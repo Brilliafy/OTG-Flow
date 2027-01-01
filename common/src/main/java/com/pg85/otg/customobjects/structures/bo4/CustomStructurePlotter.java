@@ -51,8 +51,11 @@ public class CustomStructurePlotter
 
 	// One-time spawn-BO4 initialization monitor (never touched again after chunk 1).
 	private final Object spawnPlotMonitor = new Object();
-	// Fallback global monitor for admin /spawn, batch deterministic planning, and huge-radius (>64 chunk) BO4s.
-	private final Object plotWriteMonitor = new Object();
+	// Strict lock order: spawnPlotMonitor -> plotModeLock (read for striped, write for global) -> plotStripes[ascending].
+	// Normal striped BO4 plotters share the readLock (full parallel throughput), while global/spawn
+	// plotters hold the writeLock (100% exclusive against BOTH global and striped plotters).
+	private final java.util.concurrent.locks.ReentrantReadWriteLock plotModeLock =
+			new java.util.concurrent.locks.ReentrantReadWriteLock(true);
 
 	// Lock-free telemetry counters (read via reflection by WorldFlow Diag).
 	public static final java.util.concurrent.atomic.AtomicLong PLOT_WAIT_NANOS = new java.util.concurrent.atomic.AtomicLong();
@@ -212,13 +215,17 @@ public class CustomStructurePlotter
 		prewarmSpawnChunkBo4s(world, spawnChunk);
 		synchronized (this.spawnPlotMonitor) {
 			if (!this.structurePlottedAtSpawn) {
-				synchronized (this.plotWriteMonitor) {
+				java.util.concurrent.locks.ReentrantReadWriteLock.WriteLock wl = this.plotModeLock.writeLock();
+				wl.lock();
+				try {
 					if (!this.structurePlottedAtSpawn) {
 						this.structurePlottedAtSpawn = true;
 						Random spawnRand = com.pg85.otg.util.helpers.RandomHelper.getRandomForCoords(
 								spawnChunk.getChunkX() * 16 + 8, spawnChunk.getChunkZ() * 16 + 7, world.getSeed());
 						plotStructuresInternal(structureCache, null, null, world, spawnRand, spawnChunk, true);
 					}
+				} finally {
+					wl.unlock();
 				}
 			}
 		}
@@ -406,12 +413,16 @@ public class CustomStructurePlotter
             int c = Integer.compare(a.getChunkX(), b.getChunkX());
             return c != 0 ? c : Integer.compare(a.getChunkZ(), b.getChunkZ());
         });
-        synchronized (this.plotWriteMonitor) {
+        java.util.concurrent.locks.ReentrantReadWriteLock.WriteLock wl = this.plotModeLock.writeLock();
+        wl.lock();
+        try {
             for (ChunkCoordinate coord : sorted) {
                 Random coordRand = com.pg85.otg.util.helpers.RandomHelper.getRandomForCoords(
                         coord.getChunkX() * 16 + 8, coord.getChunkZ() * 16 + 7, world.getSeed());
                 plotStructuresInternal(structureCache, null, null, world, coordRand, coord, false);
             }
+        } finally {
+            wl.unlock();
         }
     }
 
@@ -437,7 +448,7 @@ public class CustomStructurePlotter
                 center
         };
         if (!this.structurePlottedAtSpawn) {
-            ensureSpawnPlot(structureCache, world, center);
+            ensureSpawnPlotOutsideRegionLock(structureCache, world);
         }
         for (ChunkCoordinate coord : coords) {
             int mode = classifyBo4Coord(world, coord);
@@ -452,7 +463,9 @@ public class CustomStructurePlotter
             if (mode == 2) {
                 PLOT_GLOBAL_CALLS.incrementAndGet();
                 long tw = System.nanoTime();
-                synchronized (this.plotWriteMonitor) {
+                java.util.concurrent.locks.ReentrantReadWriteLock.WriteLock wl = this.plotModeLock.writeLock();
+                wl.lock();
+                try {
                     long th = System.nanoTime();
                     recordPlotWait(th - tw, coord, "global");
                     try {
@@ -460,28 +473,38 @@ public class CustomStructurePlotter
                     } finally {
                         recordPlotHold(System.nanoTime() - th, coord, "global");
                     }
+                } finally {
+                    wl.unlock();
                 }
             } else {
                 PLOT_STRIPE_CALLS.incrementAndGet();
                 int cellRadius = mode >= 10 ? (mode - 10) : (mode == 4 ? 4 : (mode == 3 ? 2 : 1));
                 int[] stripes = sortedMacroStripes(coord.getChunkX(), coord.getChunkZ(), cellRadius);
                 long tw = System.nanoTime();
-                for (int i = 0; i < stripes.length; i++) {
-                    java.util.concurrent.locks.ReentrantLock l = this.plotStripes[stripes[i]];
-                    if (!l.tryLock()) {
-                        l.lock();
-                    }
-                }
-                long th = System.nanoTime();
-                recordPlotWait(th - tw, coord, "stripe");
-                String[] plotDiag = new String[1];
+                java.util.concurrent.locks.ReentrantReadWriteLock.ReadLock rl = this.plotModeLock.readLock();
+                rl.lock();
+                int lockedCount = 0;
                 try {
-                    plotStructuresInternal(structureCache, null, null, world, coordRand, coord, false, plotDiag);
+                    for (int i = 0; i < stripes.length; i++) {
+                        java.util.concurrent.locks.ReentrantLock l = this.plotStripes[stripes[i]];
+                        if (!l.tryLock()) {
+                            l.lock();
+                        }
+                        lockedCount++;
+                    }
+                    long th = System.nanoTime();
+                    recordPlotWait(th - tw, coord, "stripe");
+                    String[] plotDiag = new String[1];
+                    try {
+                        plotStructuresInternal(structureCache, null, null, world, coordRand, coord, false, plotDiag);
+                    } finally {
+                        recordPlotHold(System.nanoTime() - th, coord, "stripe", plotDiag[0]);
+                    }
                 } finally {
-                    recordPlotHold(System.nanoTime() - th, coord, "stripe", plotDiag[0]);
-                    for (int i = stripes.length - 1; i >= 0; i--) {
+                    for (int i = lockedCount - 1; i >= 0; i--) {
                         this.plotStripes[stripes[i]].unlock();
                     }
+                    rl.unlock();
                 }
             }
         }
@@ -490,7 +513,9 @@ public class CustomStructurePlotter
     private void ensureSpawnPlot(CustomStructureCache structureCache, LocalWorld world, ChunkCoordinate chunkCoord) {
         synchronized (this.spawnPlotMonitor) {
             if (!this.structurePlottedAtSpawn) {
-                synchronized (this.plotWriteMonitor) {
+                java.util.concurrent.locks.ReentrantReadWriteLock.WriteLock wl = this.plotModeLock.writeLock();
+                wl.lock();
+                try {
                     if (!this.structurePlottedAtSpawn) {
                         this.structurePlottedAtSpawn = true;
                         ChunkCoordinate spawnChunk = world.getSpawnChunk();
@@ -500,6 +525,8 @@ public class CustomStructurePlotter
                             plotStructuresInternal(structureCache, null, null, world, spawnRand, spawnChunk, true);
                         }
                     }
+                } finally {
+                    wl.unlock();
                 }
             }
         }
@@ -560,6 +587,8 @@ public class CustomStructurePlotter
 
     private static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Void>> PREWARM_FUTURES =
             new java.util.concurrent.ConcurrentHashMap<>();
+    private static final ThreadLocal<java.util.HashSet<String>> ACTIVE_PREWARMS =
+            ThreadLocal.withInitial(java.util.HashSet::new);
 
     private static void prewarmBo4Candidate(LocalWorld world, BO4 bo4) {
         if (world == null || bo4 == null || bo4.isInvalidConfig) {
@@ -569,62 +598,72 @@ public class CustomStructurePlotter
         if (name == null) {
             return;
         }
-        java.util.concurrent.CompletableFuture<Void> existing = PREWARM_FUTURES.get(name);
-        if (existing != null) {
-            if (!existing.isDone()) {
-                try {
-                    existing.get(15L, java.util.concurrent.TimeUnit.SECONDS);
-                } catch (Throwable ignored) {
-                }
-            }
-            return;
-        }
-        java.util.concurrent.CompletableFuture<Void> mine = new java.util.concurrent.CompletableFuture<>();
-        java.util.concurrent.CompletableFuture<Void> raced = PREWARM_FUTURES.putIfAbsent(name, mine);
-        if (raced != null) {
-            if (!raced.isDone()) {
-                try {
-                    raced.get(15L, java.util.concurrent.TimeUnit.SECONDS);
-                } catch (Throwable ignored) {
-                }
-            }
+        String worldName = world.getName();
+        String key = (worldName != null ? worldName : "") + '\0' + name;
+        java.util.HashSet<String> active = ACTIVE_PREWARMS.get();
+        if (!active.add(key)) {
             return;
         }
         try {
-            // Compute and cache BO4 minimumSize (recursive branch walk + cold disk I/O)
-            // OUTSIDE macro-region stripe locks so nearby chunks never stall up to 12s.
-            if (bo4.getConfig().minimumSizeTop == -1
-                    || bo4.getConfig().minimumSizeBottom == -1
-                    || bo4.getConfig().minimumSizeLeft == -1
-                    || bo4.getConfig().minimumSizeRight == -1) {
-                try {
-                    BO4CustomStructureCoordinate coord = new BO4CustomStructureCoordinate(
-                            world, bo4, null, Rotation.NORTH, 0, (short) 0, 0, 0, false, false, null);
-                    new BO4CustomStructure(world, coord).getMinimumSize(world);
-                } catch (InvalidConfigException e) {
-                    bo4.isInvalidConfig = true;
-                    return;
-                } catch (Throwable ignored) {
+            java.util.concurrent.CompletableFuture<Void> existing = PREWARM_FUTURES.get(key);
+            if (existing != null) {
+                if (!existing.isDone()) {
+                    try {
+                        existing.get(15L, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (Throwable ignored) {
+                    }
                 }
-            }
-            com.pg85.otg.customobjects.structures.Branch[] branches = bo4.getBranches();
-            if (branches == null || branches.length == 0) {
                 return;
             }
-            java.util.HashSet<String> visited = new java.util.HashSet<>();
-            visited.add(name);
-            int[] budget = new int[] { 2048 };
-            for (com.pg85.otg.customobjects.structures.Branch b : branches) {
-                if (budget[0] <= 0) {
-                    break;
+            java.util.concurrent.CompletableFuture<Void> mine = new java.util.concurrent.CompletableFuture<>();
+            java.util.concurrent.CompletableFuture<Void> raced = PREWARM_FUTURES.putIfAbsent(key, mine);
+            if (raced != null) {
+                if (!raced.isDone()) {
+                    try {
+                        raced.get(15L, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (Throwable ignored) {
+                    }
                 }
-                if (b instanceof com.pg85.otg.customobjects.bo4.bo4function.BO4BranchFunction) {
-                    ((com.pg85.otg.customobjects.bo4.bo4function.BO4BranchFunction) b).prewarmBranches(world, 16, visited, budget);
-                }
+                return;
             }
-        } catch (Throwable ignored) {
+            try {
+                // Compute and cache BO4 minimumSize (recursive branch walk + cold disk I/O)
+                // OUTSIDE macro-region stripe locks so nearby chunks never stall up to 12s.
+                if (bo4.getConfig().minimumSizeTop == -1
+                        || bo4.getConfig().minimumSizeBottom == -1
+                        || bo4.getConfig().minimumSizeLeft == -1
+                        || bo4.getConfig().minimumSizeRight == -1) {
+                    try {
+                        BO4CustomStructureCoordinate coord = new BO4CustomStructureCoordinate(
+                                world, bo4, null, Rotation.NORTH, 0, (short) 0, 0, 0, false, false, null);
+                        new BO4CustomStructure(world, coord).getMinimumSize(world);
+                    } catch (InvalidConfigException e) {
+                        bo4.isInvalidConfig = true;
+                        return;
+                    } catch (Throwable ignored) {
+                    }
+                }
+                com.pg85.otg.customobjects.structures.Branch[] branches = bo4.getBranches();
+                if (branches == null || branches.length == 0) {
+                    return;
+                }
+                java.util.HashSet<String> visited = new java.util.HashSet<>();
+                visited.add(name);
+                int[] budget = new int[] { 2048 };
+                for (com.pg85.otg.customobjects.structures.Branch b : branches) {
+                    if (budget[0] <= 0) {
+                        break;
+                    }
+                    if (b instanceof com.pg85.otg.customobjects.bo4.bo4function.BO4BranchFunction) {
+                        ((com.pg85.otg.customobjects.bo4.bo4function.BO4BranchFunction) b).prewarmBranches(world, 16, visited, budget);
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                mine.complete(null);
+            }
         } finally {
-            mine.complete(null);
+            active.remove(key);
         }
     }
 
@@ -683,7 +722,9 @@ public class CustomStructurePlotter
                 }
                 synchronized (this.spawnPlotMonitor) {
                     if (!this.structurePlottedAtSpawn) {
-                        synchronized (this.plotWriteMonitor) {
+                        java.util.concurrent.locks.ReentrantReadWriteLock.WriteLock wl = this.plotModeLock.writeLock();
+                        wl.lock();
+                        try {
                             if (!this.structurePlottedAtSpawn) {
                                 this.structurePlottedAtSpawn = true;
                                 if (spawnChunk != null && !chunkCoord.equals(spawnChunk)) {
@@ -692,6 +733,8 @@ public class CustomStructurePlotter
                                     plotStructuresInternal(structureCache, null, null, world, spawnRand, spawnChunk, true);
                                 }
                             }
+                        } finally {
+                            wl.unlock();
                         }
                     }
                 }
@@ -750,7 +793,9 @@ public class CustomStructurePlotter
         if (useGlobalMonitor) {
             PLOT_GLOBAL_CALLS.incrementAndGet();
             long tw = System.nanoTime();
-            synchronized (this.plotWriteMonitor) {
+            java.util.concurrent.locks.ReentrantReadWriteLock.WriteLock wl = this.plotModeLock.writeLock();
+            wl.lock();
+            try {
                 long th = System.nanoTime();
                 recordPlotWait(th - tw, chunkCoord, "global");
                 try {
@@ -758,27 +803,37 @@ public class CustomStructurePlotter
                 } finally {
                     recordPlotHold(System.nanoTime() - th, chunkCoord, "global");
                 }
+            } finally {
+                wl.unlock();
             }
         }
         PLOT_STRIPE_CALLS.incrementAndGet();
         int[] stripes = sortedMacroStripes(chunkCoord.getChunkX(), chunkCoord.getChunkZ(), macroCellRadius);
         long tw = System.nanoTime();
-        for (int i = 0; i < stripes.length; i++) {
-            java.util.concurrent.locks.ReentrantLock l = this.plotStripes[stripes[i]];
-            if (!l.tryLock()) {
-                l.lock();
-            }
-        }
-        long th = System.nanoTime();
-        recordPlotWait(th - tw, chunkCoord, "stripe");
-        String[] plotDiag = new String[1];
+        java.util.concurrent.locks.ReentrantReadWriteLock.ReadLock rl = this.plotModeLock.readLock();
+        rl.lock();
+        int lockedCount = 0;
         try {
-            return plotStructuresInternal(structureCache, targetStructure, targetBiomes, world, rand, chunkCoord, spawningStructureAtSpawn, plotDiag);
+            for (int i = 0; i < stripes.length; i++) {
+                java.util.concurrent.locks.ReentrantLock l = this.plotStripes[stripes[i]];
+                if (!l.tryLock()) {
+                    l.lock();
+                }
+                lockedCount++;
+            }
+            long th = System.nanoTime();
+            recordPlotWait(th - tw, chunkCoord, "stripe");
+            String[] plotDiag = new String[1];
+            try {
+                return plotStructuresInternal(structureCache, targetStructure, targetBiomes, world, rand, chunkCoord, spawningStructureAtSpawn, plotDiag);
+            } finally {
+                recordPlotHold(System.nanoTime() - th, chunkCoord, "stripe", plotDiag[0]);
+            }
         } finally {
-            recordPlotHold(System.nanoTime() - th, chunkCoord, "stripe", plotDiag[0]);
-            for (int i = stripes.length - 1; i >= 0; i--) {
+            for (int i = lockedCount - 1; i >= 0; i--) {
                 this.plotStripes[stripes[i]].unlock();
             }
+            rl.unlock();
         }
     }
 
@@ -789,8 +844,8 @@ public class CustomStructurePlotter
 
     private BO4CustomStructure plotStructuresInternal(CustomStructureCache structureCache, BO4 targetStructure, ArrayList<String> targetBiomes, LocalWorld world, Random rand, ChunkCoordinate chunkCoord, boolean spawningStructureAtSpawn, String[] plotDiag)
     {
-        // Make sure the BO4 at spawn is plotted before anything else.
-        if (!this.structurePlottedAtSpawn)
+        // Make sure the BO4 at spawn is plotted before anything else (only under exclusive writeLock).
+        if (!this.structurePlottedAtSpawn && this.plotModeLock.isWriteLockedByCurrentThread())
         {
             this.structurePlottedAtSpawn = true;
             ChunkCoordinate spawnChunk = world.getSpawnChunk();

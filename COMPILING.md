@@ -17,7 +17,7 @@ Always invoke Gradle from the **repository root**, not inside `:forge`: running 
 The distributable jar is output at:
 
 ```text
-build/libs/OTG-Flow-1.12.2-v9.7.2V.jar
+build/libs/OTG-Flow-1.12.2-v9.7.3V.jar
 ```
 
 It should be roughly **3.8 MB** because it shades the `:common` module and runtime dependencies alongside `:forge`.

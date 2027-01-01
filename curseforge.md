@@ -15,7 +15,7 @@
 
 # OpenTerrainGenerator: Flow Edition (`OTG-Flow`)
 
-**Thread-Safe, Allocation-Pruned, Concurrency-Hardened World Engine for Minecraft 1.12.2 (`v9.7.2V` + `v9.10` Fixes)**
+**Thread-Safe, Allocation-Pruned, Concurrency-Hardened World Engine for Minecraft 1.12.2 (`v9.7.3V` + `v9.10` Fixes)**
 
 ---
 
@@ -133,9 +133,9 @@ Latest verification passes **79 / 79** `model_check.py` checks and **148 mixin c
 3. Install **MixinBooter** (`10.2+`, `11.8+` recommended on plain Forge).
 4. Remove any existing `OpenTerrainGenerator-*.jar` from your `mods/` folder.
 5. Place **all three required JARs** into `mods/`:
-   - `OTG-Flow-1.12.2-v9.7.2V.jar`
-   - `worldflow-1.0.4.jar` ([WorldFlow](https://www.curseforge.com/minecraft/mc-mods/worldflow))
-   - `chunkflow-1.0.2.jar` ([ChunkFlow](https://www.curseforge.com/minecraft/mc-mods/chunkflow))
+   - `OTG-Flow-1.12.2-v9.7.3V.jar`
+   - `worldflow-1.0.5.jar` ([WorldFlow](https://www.curseforge.com/minecraft/mc-mods/worldflow))
+   - `chunkflow-1.0.3.jar` ([ChunkFlow](https://www.curseforge.com/minecraft/mc-mods/chunkflow))
 6. Start your server or singleplayer world!
 
 ---
